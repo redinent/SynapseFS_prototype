@@ -1,0 +1,282 @@
+import torch
+from typing import Dict, List, Tuple, Optional
+from synapsefs.parser.topology import PermutationGroup, TensorAxis, infer_permutation_groups
+from synapsefs.alignment.hungarian.align import align_hungarian
+from synapsefs.io.safetensors_stream import LazySafetensorsReader
+
+class UnalignableCheckpointsError(Exception):
+    """Raised when two checkpoints cannot be meaningfully aligned."""
+    pass
+
+def apply_permutation_to_tensor(t: torch.Tensor, perm: torch.Tensor, axis: int) -> torch.Tensor:
+    """
+    Applies a 1D permutation index tensor to a target tensor along a specified axis.
+    Supports 1D, 2D (Linear), and 4D (Conv2d) tensors without precision loss.
+    """
+    perm = perm.to(t.device)
+    if axis == 0:
+        return t[perm]
+    elif axis == 1:
+        if t.ndim == 2:
+            return t[:, perm]
+        elif t.ndim == 4:
+            return t[:, perm, :, :]
+        else:
+            raise ValueError(f"Unsupported ndim {t.ndim} for axis 1 permutation")
+    else:
+        raise ValueError(f"Unsupported axis {axis}")
+
+def apply_permutations_to_state_dict(
+    state_dict: Dict[str, torch.Tensor],
+    groups: List[PermutationGroup],
+    perms: Dict[str, torch.Tensor]
+) -> Dict[str, torch.Tensor]:
+    """
+    Applies recovered permutations to all affected tensors in a model's state dict.
+    """
+    new_sd = {k: v.clone() for k, v in state_dict.items()}
+    for g in groups:
+        if g.group_id not in perms:
+            continue
+        p = perms[g.group_id]
+        for ax in g.axes:
+            if ax.tensor_name in new_sd:
+                new_sd[ax.tensor_name] = apply_permutation_to_tensor(new_sd[ax.tensor_name], p, ax.axis)
+    return new_sd
+
+def compute_group_similarity_matrix(
+    model_a: Dict[str, torch.Tensor],
+    model_b: Dict[str, torch.Tensor],
+    group: PermutationGroup
+) -> torch.Tensor:
+    """
+    Computes the joint bilinear similarity matrix M for a permutation group:
+      M = sum_{incoming} W_A W_B^T + sum_{outgoing} W_A^T W_B + sum_{biases} b_A b_B^T
+    Correctly handles 4D Conv2d filters, 2D Linear layers, and 1D normalization/bias terms.
+    """
+    device = next(iter(model_a.values())).device
+    N = group.size
+    M = torch.zeros((N, N), dtype=torch.float32, device=device)
+    
+    for ax in group.axes:
+        if ax.tensor_name not in model_a or ax.tensor_name not in model_b:
+            continue
+        ta = model_a[ax.tensor_name].float()
+        tb = model_b[ax.tensor_name].float()
+        
+        if ax.axis == 0:
+            if ta.ndim == 2: # Linear out_features, in_features
+                M += torch.mm(ta, tb.t())
+            elif ta.ndim == 4: # Conv2d out_channels, in_channels, kH, kW
+                ta_2d = ta.reshape(ta.shape[0], -1)
+                tb_2d = tb.reshape(tb.shape[0], -1)
+                M += torch.mm(ta_2d, tb_2d.t())
+            elif ta.ndim == 1: # Bias, BatchNorm affine & running stats
+                M += torch.outer(ta, tb)
+        elif ax.axis == 1:
+            if ta.ndim == 2: # Linear out_features, in_features
+                # Input dimension matching: ta is (out, in), we want in x in
+                M += torch.mm(ta.t(), tb)
+            elif ta.ndim == 4: # Conv2d out_channels, in_channels, kH, kW
+                ta_in = ta.permute(1, 0, 2, 3).reshape(ta.shape[1], -1)
+                tb_in = tb.permute(1, 0, 2, 3).reshape(tb.shape[1], -1)
+                M += torch.mm(ta_in, tb_in.t())
+                
+    return M
+
+def align_models_pcd(
+    model_a: Dict[str, torch.Tensor],
+    model_b: Dict[str, torch.Tensor],
+    groups: List[PermutationGroup],
+    max_iters: int = 10,
+    confidence_threshold: float = 0.40,
+    strict_alignable: bool = False
+) -> Tuple[Dict[str, torch.Tensor], Dict[str, torch.Tensor], Dict[str, float]]:
+    """
+    In-memory Permutation Coordinate Descent (PCD / SOBLAP) for smaller checkpoints.
+    """
+    device = next(iter(model_a.values())).device
+    perms = {g.group_id: torch.arange(g.size, device=device) for g in groups}
+    b_current = {k: v.clone() for k, v in model_b.items()}
+    
+    init_dist_sq = sum(torch.norm(model_a[k].float() - model_b[k].float()).item()**2 for k in model_a)
+    
+    converged = False
+    actual_iters = 0
+    for iteration in range(max_iters):
+        actual_iters += 1
+        any_changed = False
+        
+        for g in groups:
+            if g.size <= 1:
+                continue
+                
+            M = compute_group_similarity_matrix(model_a, b_current, g)
+            new_p = align_hungarian(-M, maximize=False)
+            
+            identity = torch.arange(g.size, device=new_p.device)
+            if not torch.equal(new_p, identity):
+                any_changed = True
+                for ax in g.axes:
+                    if ax.tensor_name in b_current:
+                        b_current[ax.tensor_name] = apply_permutation_to_tensor(b_current[ax.tensor_name], new_p, ax.axis)
+                perms[g.group_id] = new_p[perms[g.group_id]]
+                
+        if not any_changed:
+            converged = True
+            break
+            
+    final_dist_sq = sum(torch.norm(model_a[k].float() - b_current[k].float()).item()**2 for k in model_a)
+    
+    tot_inner = sum(torch.sum(model_a[k].float() * b_current[k].float()).item() for k in model_a)
+    norm_a = sum(torch.sum(model_a[k].float()**2).item() for k in model_a)**0.5
+    norm_b = sum(torch.sum(b_current[k].float()**2).item() for k in model_a)**0.5
+    avg_corr = tot_inner / (norm_a * norm_b + 1e-12)
+    
+    is_alignable = (avg_corr >= confidence_threshold)
+    if strict_alignable and not is_alignable:
+        raise UnalignableCheckpointsError(
+            f"Checkpoints are not meaningfully alignable: post-alignment correlation {avg_corr:.4f} "
+            f"is below required confidence threshold {confidence_threshold:.4f}."
+        )
+    
+    metrics = {
+        "initial_l2_dist": init_dist_sq**0.5,
+        "final_l2_dist": final_dist_sq**0.5,
+        "l2_reduction_pct": max(0.0, (1.0 - (final_dist_sq / (init_dist_sq + 1e-12))**0.5) * 100.0),
+        "correlation": avg_corr,
+        "is_alignable": is_alignable,
+        "iterations": actual_iters,
+        "converged": converged
+    }
+    
+    return b_current, perms, metrics
+
+def align_models_pcd_streaming(
+    file_a: str,
+    file_b: str,
+    groups: List[PermutationGroup],
+    max_iters: int = 10,
+    confidence_threshold: float = 0.40,
+    strict_alignable: bool = False
+) -> Tuple[Dict[str, torch.Tensor], Dict[str, float]]:
+    """
+    Out-of-core Permutation Coordinate Descent (PCD / SOBLAP).
+    Streams layer pairs sequentially from disk via LazySafetensorsReader without loading
+    the full checkpoint into memory at once. Fits strictly within memory limits (<500MB peak RAM).
+    """
+    device = torch.device("cpu")
+    perms = {g.group_id: torch.arange(g.size, device=device) for g in groups}
+    
+    # Map each (tensor_name, axis) to its owner group_id for fast lookup
+    tensor_axis_to_group: Dict[Tuple[str, int], str] = {}
+    for g in groups:
+        for ax in g.axes:
+            tensor_axis_to_group[(ax.tensor_name, ax.axis)] = g.group_id
+
+    with LazySafetensorsReader(file_a) as reader_a, LazySafetensorsReader(file_b) as reader_b:
+        converged = False
+        actual_iters = 0
+        
+        for iteration in range(max_iters):
+            actual_iters += 1
+            any_changed = False
+            
+            for g in groups:
+                if g.size <= 1:
+                    continue
+                
+                N = g.size
+                M = torch.zeros((N, N), dtype=torch.float32, device=device)
+                
+                for ax in g.axes:
+                    # Stream only this tensor pair from disk
+                    ta = reader_a.get_tensor(ax.tensor_name).float()
+                    tb = reader_b.get_tensor(ax.tensor_name).float()
+                    
+                    # Apply any active permutations on the OTHER axes of tb
+                    other_axis = 1 if ax.axis == 0 else 0
+                    other_key = (ax.tensor_name, other_axis)
+                    if other_key in tensor_axis_to_group:
+                        other_gid = tensor_axis_to_group[other_key]
+                        p_other = perms[other_gid]
+                        tb = apply_permutation_to_tensor(tb, p_other, other_axis)
+                        
+                    if ax.axis == 0:
+                        if ta.ndim == 2:
+                            M += torch.mm(ta, tb.t())
+                        elif ta.ndim == 4:
+                            ta_2d = ta.reshape(ta.shape[0], -1)
+                            tb_2d = tb.reshape(tb.shape[0], -1)
+                            M += torch.mm(ta_2d, tb_2d.t())
+                        elif ta.ndim == 1:
+                            M += torch.outer(ta, tb)
+                    elif ax.axis == 1:
+                        if ta.ndim == 2:
+                            M += torch.mm(ta.t(), tb)
+                        elif ta.ndim == 4:
+                            ta_in = ta.permute(1, 0, 2, 3).reshape(ta.shape[1], -1)
+                            tb_in = tb.permute(1, 0, 2, 3).reshape(tb.shape[1], -1)
+                            M += torch.mm(ta_in, tb_in.t())
+                            
+                    del ta, tb
+                    
+                new_p = align_hungarian(-M, maximize=False)
+                if not torch.equal(new_p, perms[g.group_id]):
+                    any_changed = True
+                    perms[g.group_id] = new_p
+                    
+            if not any_changed:
+                converged = True
+                break
+                
+        # Out-of-core streaming evaluation of correlation and L2 reduction
+        tot_inner = 0.0
+        norm_a_sq = 0.0
+        norm_b_sq = 0.0
+        init_dist_sq = 0.0
+        final_dist_sq = 0.0
+        
+        all_tensor_names = reader_a.get_tensor_names()
+        for name in all_tensor_names:
+            ta = reader_a.get_tensor(name).float()
+            tb_orig = reader_b.get_tensor(name).float()
+            
+            init_dist_sq += torch.norm(ta - tb_orig).item()**2
+            
+            tb_aligned = tb_orig.clone()
+            for axis in (0, 1):
+                key = (name, axis)
+                if key in tensor_axis_to_group:
+                    gid = tensor_axis_to_group[key]
+                    tb_aligned = apply_permutation_to_tensor(tb_aligned, perms[gid], axis)
+                    
+            final_dist_sq += torch.norm(ta - tb_aligned).item()**2
+            tot_inner += torch.sum(ta * tb_aligned).item()
+            norm_a_sq += torch.sum(ta**2).item()
+            norm_b_sq += torch.sum(tb_aligned**2).item()
+            
+            del ta, tb_orig, tb_aligned
+            
+        norm_a = norm_a_sq**0.5
+        norm_b = norm_b_sq**0.5
+        avg_corr = tot_inner / (norm_a * norm_b + 1e-12)
+        is_alignable = (avg_corr >= confidence_threshold)
+        
+        if strict_alignable and not is_alignable:
+            raise UnalignableCheckpointsError(
+                f"Checkpoints are not meaningfully alignable: post-alignment correlation {avg_corr:.4f} "
+                f"is below required confidence threshold {confidence_threshold:.4f}."
+            )
+            
+        metrics = {
+            "initial_l2_dist": init_dist_sq**0.5,
+            "final_l2_dist": final_dist_sq**0.5,
+            "l2_reduction_pct": max(0.0, (1.0 - (final_dist_sq / (init_dist_sq + 1e-12))**0.5) * 100.0),
+            "correlation": avg_corr,
+            "is_alignable": is_alignable,
+            "iterations": actual_iters,
+            "converged": converged
+        }
+        
+        return perms, metrics

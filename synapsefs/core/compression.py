@@ -1,0 +1,230 @@
+import torch
+import numpy as np
+import lzma
+import os
+from torch.utils.cpp_extension import load
+
+_range_coder = None
+def get_range_coder():
+    global _range_coder
+    if _range_coder is None:
+        src_path = os.path.join(os.path.dirname(__file__), "csrc", "range_coder.cpp")
+        if os.path.exists(src_path):
+            print("Compiling C++ Range Coder (this may take a minute on first run)...")
+            _range_coder = load(
+                name="range_coder_ext",
+                sources=[src_path],
+                extra_cflags=['-O3', '-fopenmp'],
+                extra_ldflags=['-fopenmp'],
+                verbose=False
+            )
+        else:
+            raise RuntimeError(f"Source file not found at {src_path}")
+    return _range_coder
+
+def zigzag_encode(t: torch.Tensor) -> torch.Tensor:
+    """
+    Encodes signed integers to unsigned integers to eliminate two's-complement
+    sign extension (maps 0->0, -1->1, 1->2, -2->3, etc.).
+    Uses 64-bit intermediate to prevent overflow on extreme values.
+    """
+    t_64 = t.to(torch.int64)
+    is_neg = t_64 < 0
+    res = torch.empty_like(t_64)
+    res[~is_neg] = t_64[~is_neg] * 2
+    res[is_neg] = (-t_64[is_neg]) * 2 - 1
+    return res.to(t.dtype)
+
+def zigzag_decode(z: torch.Tensor) -> torch.Tensor:
+    """
+    Reverses ZigZag encoding back to signed integers without overflow.
+    """
+    elem_size = z.element_size()
+    if elem_size == 2:
+        z_unsigned = z.to(torch.int32) & 0xFFFF
+    else:
+        z_unsigned = z.to(torch.int64) & 0xFFFFFFFF
+    is_odd = (z_unsigned & 1) == 1
+    res = torch.empty_like(z_unsigned)
+    res[~is_odd] = z_unsigned[~is_odd] // 2
+    res[is_odd] = -((z_unsigned[is_odd] + 1) // 2)
+    return res.to(z.dtype)
+
+try:
+    import zstandard as zstd
+    HAS_ZSTD = True
+except ImportError:
+    import zlib
+    HAS_ZSTD = False
+
+def float_to_unsigned_int(t: torch.Tensor) -> torch.Tensor:
+    """
+    Maps floating point tensor to unsigned integers while preserving monotonicity.
+    Supports float16, bfloat16, and float32. (FM-Delta mapping)
+    """
+    if t.dtype in (torch.float16, torch.bfloat16):
+        t_int = t.contiguous().view(torch.int16)
+        mask = t_int < 0
+        result = t_int.clone()
+        msb_mask = torch.tensor([-32768], dtype=torch.int16, device=t.device)
+        all_mask = torch.tensor([-1], dtype=torch.int16, device=t.device)
+        result[~mask] = result[~mask] ^ msb_mask
+        result[mask] = result[mask] ^ all_mask
+        return result
+    else:
+        t_int = t.contiguous().view(torch.int32)
+        mask = t_int < 0
+        result = t_int.clone()
+        msb_mask = torch.tensor([-2147483648], dtype=torch.int32, device=t.device)
+        all_mask = torch.tensor([-1], dtype=torch.int32, device=t.device)
+        result[~mask] = result[~mask] ^ msb_mask
+        result[mask] = result[mask] ^ all_mask
+        return result
+
+def unsigned_int_to_float(t_int: torch.Tensor, target_dtype: torch.dtype = torch.float32) -> torch.Tensor:
+    """
+    Reverses the mapping from unsigned integers to floating point.
+    Supports float16, bfloat16, and float32.
+    """
+    if target_dtype in (torch.float16, torch.bfloat16):
+        result = t_int.clone()
+        mask_positive = result < 0
+        msb_mask = torch.tensor([-32768], dtype=torch.int16, device=t_int.device)
+        all_mask = torch.tensor([-1], dtype=torch.int16, device=t_int.device)
+        result[mask_positive] = result[mask_positive] ^ msb_mask
+        result[~mask_positive] = result[~mask_positive] ^ all_mask
+        return result.view(target_dtype)
+    else:
+        result = t_int.clone()
+        mask_positive = result < 0
+        msb_mask = torch.tensor([-2147483648], dtype=torch.int32, device=t_int.device)
+        all_mask = torch.tensor([-1], dtype=torch.int32, device=t_int.device)
+        result[mask_positive] = result[mask_positive] ^ msb_mask
+        result[~mask_positive] = result[~mask_positive] ^ all_mask
+        return result.view(torch.float32)
+
+def byte_group_encode(t_int_delta: torch.Tensor) -> bytes:
+    """
+    Takes an integer tensor delta (int16 or int32), views it as bytes,
+    and groups the bytes by significance.
+    """
+    bytes_per_elem = t_int_delta.element_size()
+    flat = t_int_delta.flatten()
+    bytes_tensor = flat.view(torch.uint8).view(-1, bytes_per_elem).t().contiguous()
+    return bytes_tensor.cpu().numpy().tobytes()
+
+def byte_group_decode(grouped_bytes: bytes, original_shape: torch.Size, device: torch.device, dtype: torch.dtype = torch.float32) -> torch.Tensor:
+    """
+    Reverses byte grouping for both 16-bit and 32-bit floats.
+    """
+    bytes_per_elem = 2 if dtype in (torch.float16, torch.bfloat16) else 4
+    int_type = torch.int16 if bytes_per_elem == 2 else torch.int32
+    grouped_tensor = torch.from_numpy(np.frombuffer(grouped_bytes, dtype=np.uint8).copy()).to(device)
+    N = grouped_tensor.numel() // bytes_per_elem
+    grouped_tensor = grouped_tensor.view(bytes_per_elem, N)
+    bytes_tensor = grouped_tensor.t().contiguous()
+    t_int_delta = bytes_tensor.view(int_type)
+    return t_int_delta.view(original_shape)
+
+def compress_residual(tuned_tensor: torch.Tensor, base_tensor: torch.Tensor, method: str = "fmpp") -> bytes:
+    """
+    Compresses the residual between tuned_tensor and base_tensor.
+    Defaults to chunk-parallel FM++ prefix-extended range coder.
+    Natively supports float16, bfloat16, and float32.
+    """
+    orig_dtype = tuned_tensor.dtype
+    if orig_dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        raise TypeError(f"Unsupported dtype for compression: {orig_dtype}")
+    if base_tensor.dtype != orig_dtype:
+        raise TypeError(f"Dtype mismatch: {tuned_tensor.dtype} vs {base_tensor.dtype}")
+    
+    # 1. FM-Delta mapping in native precision (int16 for fp16/bf16, int32 for fp32)
+    u_tuned = float_to_unsigned_int(tuned_tensor)
+    u_base = float_to_unsigned_int(base_tensor)
+    
+    # 2. Integer subtraction
+    int_delta = u_tuned - u_base
+    
+    if method == "fmpp":
+        rc = get_range_coder()
+        return rc.encode_fmpp_cxx(int_delta.to(torch.int32).cpu())
+        
+    if method == "range_cpp":
+        rc = get_range_coder()
+        return rc.encode_cxx(int_delta.to(torch.int32).cpu())
+        
+    if method in ("zigzag_bg_range", "fm_diff_bg_range"):
+        zz = zigzag_encode(int_delta)
+        grouped_bytes = byte_group_encode(zz)
+        num_planes = 2 if orig_dtype in (torch.float16, torch.bfloat16) else 4
+        plane_size = int_delta.numel()
+        rc = get_range_coder()
+        return rc.encode_byte_grouped_cxx(grouped_bytes, num_planes, plane_size)
+        
+    if method in ("bg_range", "bytegroup_range"):
+        grouped_bytes = byte_group_encode(int_delta)
+        num_planes = 2 if orig_dtype in (torch.float16, torch.bfloat16) else 4
+        plane_size = int_delta.numel()
+        rc = get_range_coder()
+        return rc.encode_byte_grouped_cxx(grouped_bytes, num_planes, plane_size)
+        
+    grouped_bytes = byte_group_encode(int_delta)
+    
+    # Standard compression fallbacks
+    if method == "lzma":
+        return lzma.compress(grouped_bytes, preset=9 | lzma.PRESET_EXTREME)
+    elif method == "zstd" and HAS_ZSTD:
+        cctx = zstd.ZstdCompressor(level=3)
+        return cctx.compress(grouped_bytes)
+    else:
+        return zlib.compress(grouped_bytes, level=6)
+
+def decompress_residual(compressed_bytes: bytes, base_tensor: torch.Tensor, target_dtype=None, method: str = "fmpp") -> torch.Tensor:
+    """
+    Reconstructs the fine-tuned tensor exactly in its native precision.
+    Defaults to chunk-parallel FM++ prefix-extended range coder.
+    """
+    if target_dtype is None:
+        target_dtype = base_tensor.dtype
+        
+    if method == "fmpp":
+        rc = get_range_coder()
+        int_delta = rc.decode_fmpp_cxx(compressed_bytes, list(base_tensor.shape))
+        int_delta = int_delta.to(base_tensor.device)
+        if base_tensor.dtype in (torch.float16, torch.bfloat16):
+            int_delta = int_delta.to(torch.int16)
+    elif method == "range_cpp":
+        rc = get_range_coder()
+        int_delta = rc.decode_cxx(compressed_bytes, list(base_tensor.shape))
+        int_delta = int_delta.to(base_tensor.device)
+        if base_tensor.dtype in (torch.float16, torch.bfloat16):
+            int_delta = int_delta.to(torch.int16)
+    elif method in ("zigzag_bg_range", "fm_diff_bg_range"):
+        rc = get_range_coder()
+        plane_size = base_tensor.numel()
+        grouped_bytes = rc.decode_byte_grouped_cxx(compressed_bytes, plane_size)
+        zz = byte_group_decode(grouped_bytes, base_tensor.shape, base_tensor.device, dtype=base_tensor.dtype)
+        int_delta = zigzag_decode(zz)
+    elif method in ("bg_range", "bytegroup_range"):
+        rc = get_range_coder()
+        plane_size = base_tensor.numel()
+        grouped_bytes = rc.decode_byte_grouped_cxx(compressed_bytes, plane_size)
+        int_delta = byte_group_decode(grouped_bytes, base_tensor.shape, base_tensor.device, dtype=base_tensor.dtype)
+    else:
+        # Standard decompression fallbacks
+        if method == "lzma":
+            grouped_bytes = lzma.decompress(compressed_bytes)
+        elif method == "zstd" and HAS_ZSTD:
+            dctx = zstd.ZstdDecompressor()
+            grouped_bytes = dctx.decompress(compressed_bytes)
+        else:
+            grouped_bytes = zlib.decompress(compressed_bytes)
+            
+        int_delta = byte_group_decode(grouped_bytes, base_tensor.shape, base_tensor.device, dtype=base_tensor.dtype)
+    
+    # Integer addition in native precision
+    u_base = float_to_unsigned_int(base_tensor)
+    u_tuned = u_base + int_delta
+    
+    # Reverse FM-Delta mapping
+    return unsigned_int_to_float(u_tuned, target_dtype)

@@ -1,0 +1,61 @@
+{
+  "model_type": "cnn",
+  "input_shape": [
+    3,
+    32,
+    32
+  ],
+  "layers": [
+    {
+      "type": "conv2d",
+      "in_channels": 3,
+      "out_channels": 8,
+      "kernel_size": 3,
+      "stride": 1,
+      "padding": 1,
+      "bias": true
+    },
+    {
+      "type": "batchnorm2d",
+      "num_features": 8
+    },
+    {
+      "type": "relu"
+    },
+    {
+      "type": "maxpool2d",
+      "kernel_size": 2,
+      "stride": 2
+    },
+    {
+      "type": "conv2d",
+      "in_channels": 8,
+      "out_channels": 16,
+      "kernel_size": 3,
+      "stride": 1,
+      "padding": 1,
+      "bias": true
+    },
+    {
+      "type": "batchnorm2d",
+      "num_features": 16
+    },
+    {
+      "type": "relu"
+    },
+    {
+      "type": "maxpool2d",
+      "kernel_size": 2,
+      "stride": 2
+    },
+    {
+      "type": "flatten"
+    },
+    {
+      "type": "linear",
+      "in_features": 1024,
+      "out_features": 10,
+      "bias": true
+    }
+  ]
+}
