@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61.0.0", "wheel", "torch>=2.0.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "synapsefs"
+version = "0.1.0"
+description = "Version control for neural network checkpoints using PCD and FM-Delta compression."
+requires-python = ">=3.9"
+dependencies = [
+    "torch>=2.0.0",
+    "safetensors>=0.3.0",
+    "numpy",
+]
+
+[project.scripts]
+synapse = "synapsefs.vcs.synapseclient:main"
+
+[tool.setuptools]
+packages = ["synapsefs"]
