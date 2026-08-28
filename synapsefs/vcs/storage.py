@@ -26,6 +26,9 @@ class LocalAtomicStorage(StorageBackend):
     def _get_path(self, obj_hash: str) -> str:
         return os.path.join(self.objects_dir, obj_hash[:2], obj_hash[2:])
 
+    def get_path(self, obj_hash: str) -> str:
+        return self._get_path(obj_hash)
+
     def exists(self, obj_hash: str) -> bool:
         return os.path.exists(self._get_path(obj_hash))
 

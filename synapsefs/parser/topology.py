@@ -46,11 +46,18 @@ def infer_permutation_groups(tensor_shapes: Dict[str, Tuple[int, ...]], config: 
     """
     Constructs the layer graph and identifies permutation groups for MLP and CNN architectures.
     Links 2D/4D weights with corresponding biases, normalization parameters (BatchNorm/LayerNorm),
-    and the subsequent layer's input channels.
+    and the subsequent layer's input channels. Handles multi-branch ResNet residual shortcuts
+    by locking shortcut branches to their corresponding block output/input groups.
     """
     # 1. Identify all 2D+ weights (Linear out, in or Conv2d out, in, kH, kW)
     weights_nd = [k for k, shape in tensor_shapes.items() if len(shape) >= 2 and ('weight' in k or 'kernel' in k)]
-    weights_nd.sort(key=_extract_numbers)
+    
+    # Separate main branch weights from shortcut/downsample weights
+    main_weights = [w for w in weights_nd if 'downsample' not in w and 'shortcut' not in w]
+    shortcut_weights = [w for w in weights_nd if 'downsample' in w or 'shortcut' in w]
+    
+    main_weights.sort(key=_extract_numbers)
+    shortcut_weights.sort(key=_extract_numbers)
     
     # 1D parameters (biases, running stats, affine scales)
     params_1d = {k: shape[0] for k, shape in tensor_shapes.items() if len(shape) == 1}
@@ -58,7 +65,7 @@ def infer_permutation_groups(tensor_shapes: Dict[str, Tuple[int, ...]], config: 
 
     groups_map: Dict[str, PermutationGroup] = {}
     
-    for i, w_name in enumerate(weights_nd):
+    for i, w_name in enumerate(main_weights):
         shape = tensor_shapes[w_name]
         out_dim = shape[0]
         w_nums = _extract_numbers(w_name)
@@ -84,10 +91,6 @@ def infer_permutation_groups(tensor_shapes: Dict[str, Tuple[int, ...]], config: 
             p_nums = _extract_numbers(p_name)
             p_num = p_nums[0] if p_nums else -1
             
-            # Match if:
-            # a) same index (e.g., conv1 and bn1)
-            # b) sequential index in nn.Sequential (e.g., layers.0 and layers.1)
-            # c) common prefix
             is_bn_or_norm = ('bn' in p_name or 'norm' in p_name or 'mean' in p_name or 'var' in p_name)
             shares_index = (p_num == w_num)
             is_sequential_next = (p_num == w_num + 1 and 'layers' in p_name)
@@ -96,14 +99,34 @@ def infer_permutation_groups(tensor_shapes: Dict[str, Tuple[int, ...]], config: 
                 group.axes.append(TensorAxis(p_name, 0))
                 assigned_1d.add(p_name)
 
-        # Link to next layer's input dimension (axis 1)
-        if i + 1 < len(weights_nd):
-            next_w = weights_nd[i + 1]
+        # Link to next main layer's input dimension (axis 1)
+        if i + 1 < len(main_weights):
+            next_w = main_weights[i + 1]
             next_shape = tensor_shapes[next_w]
-            # Next layer's input channel is axis 1
             if next_shape[1] == out_dim:
                 group.axes.append(TensorAxis(next_w, 1))
                 
         groups_map[w_name] = group
 
+    # 2. Lock shortcut / downsample branches to block output & input groups
+    for sc_w in shortcut_weights:
+        sc_shape = tensor_shapes[sc_w]
+        sc_out, sc_in = sc_shape[0], sc_shape[1]
+        sc_prefix = _get_prefix(sc_w)
+        
+        # Find matching main block output group with same prefix/block number
+        matched_out_group = None
+        for w_name in main_weights:
+            if _get_prefix(w_name).split('.')[0] == sc_prefix.split('.')[0] and tensor_shapes[w_name][0] == sc_out:
+                matched_out_group = groups_map[w_name]
+        
+        if matched_out_group is not None:
+            matched_out_group.axes.append(TensorAxis(sc_w, 0))
+            # Link shortcut bias / bn if present
+            for p_name in params_1d:
+                if sc_prefix in p_name and p_name not in assigned_1d:
+                    matched_out_group.axes.append(TensorAxis(p_name, 0))
+                    assigned_1d.add(p_name)
+
     return list(groups_map.values())
+

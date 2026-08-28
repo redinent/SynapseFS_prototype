@@ -8,18 +8,20 @@ _range_coder = None
 def get_range_coder():
     global _range_coder
     if _range_coder is None:
-        src_path = os.path.join(os.path.dirname(__file__), "csrc", "range_coder.cpp")
-        if os.path.exists(src_path):
-            print("Compiling C++ Range Coder (this may take a minute on first run)...")
-            _range_coder = load(
-                name="range_coder_ext",
-                sources=[src_path],
-                extra_cflags=['-O3', '-fopenmp'],
-                extra_ldflags=['-fopenmp'],
-                verbose=False
-            )
-        else:
-            raise RuntimeError(f"Source file not found at {src_path}")
+        try:
+            from synapsefs.core import range_coder_ext
+            _range_coder = range_coder_ext
+        except ImportError:
+            src_path = os.path.join(os.path.dirname(__file__), "csrc", "range_coder.cpp")
+            if os.path.exists(src_path):
+                _range_coder = load(
+                    name="range_coder_ext",
+                    sources=[src_path],
+                    extra_cflags=['-O3', '-std=c++17'],
+                    verbose=False
+                )
+            else:
+                raise RuntimeError(f"Source file not found at {src_path}")
     return _range_coder
 
 def zigzag_encode(t: torch.Tensor) -> torch.Tensor:

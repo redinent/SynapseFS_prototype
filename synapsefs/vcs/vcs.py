@@ -84,6 +84,18 @@ class SynapseVCS:
         if self.get_branch(branch_name) is not None:
             raise ValueError(f"Branch '{branch_name}' already exists.")
         self.update_branch(branch_name, source_hash)
+
+    def branch(self, branch_name: Optional[str] = None, source_branch: Optional[str] = None) -> List[str] | str:
+        if branch_name is not None:
+            self.create_branch(branch_name, source_branch)
+            return branch_name
+        return self.list_branches()
+
+    def status(self) -> Dict[str, Optional[str]]:
+        return {
+            "branch": self.get_current_branch(),
+            "head": self.get_head_commit()
+        }
     
     def get_head_commit(self) -> Optional[str]:
         return self.get_branch(self.get_current_branch())
@@ -392,5 +404,6 @@ class SynapseVCS:
         )
         merge_hash = self.store.save_commit(merge_commit)
         self.update_branch(current_branch, merge_hash)
+        self.checkout(current_branch)
         
         return merge_hash
