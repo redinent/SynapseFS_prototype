@@ -2,7 +2,7 @@ import sys
 from setuptools import setup, find_packages
 from torch.utils import cpp_extension
 
-extra_compile_args = ['-O3', '-std=c++17'] if sys.platform != 'win32' else ['/O2', '/std:c++17']
+extra_compile_args = ['-O3', '-std=c++17'] if sys.platform != 'win32' else {'cxx': ['/O2', '/std:c++17']}
 
 setup(
     name='synapsefs',

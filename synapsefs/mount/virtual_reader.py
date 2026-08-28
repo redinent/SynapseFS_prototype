@@ -21,7 +21,8 @@ class VirtualSafetensorsReader:
                  permutations: Optional[Dict[str, Any]] = None,
                  method: str = "fmpp",
                  full_blob_bytes: Optional[bytes] = None):
-        self.lock = threading.Lock()
+        self.cache_lock = threading.Lock()
+        self.tensor_locks = {}
         self.full_blob_bytes = full_blob_bytes
         self.method = method
         
@@ -70,9 +71,17 @@ class VirtualSafetensorsReader:
         self._max_cached_tensors = 8
 
     def _get_tensor_bytes(self, tensor_name: str) -> bytes:
-        with self.lock:
+        with self.cache_lock:
             if tensor_name in self._tensor_cache:
                 return self._tensor_cache[tensor_name]
+            if tensor_name not in self.tensor_locks:
+                self.tensor_locks[tensor_name] = threading.Lock()
+            t_lock = self.tensor_locks[tensor_name]
+            
+        with t_lock:
+            with self.cache_lock:
+                if tensor_name in self._tensor_cache:
+                    return self._tensor_cache[tensor_name]
             
             begin, end, dtype_str, shape = self.tensor_ranges[tensor_name]
             
@@ -107,11 +116,14 @@ class VirtualSafetensorsReader:
                 raw_bytes = t_contig.numpy().tobytes()
                 
             # Manage LRU cache
-            if len(self._cache_order) >= self._max_cached_tensors:
-                evict = self._cache_order.pop(0)
-                self._tensor_cache.pop(evict, None)
-            self._tensor_cache[tensor_name] = raw_bytes
-            self._cache_order.append(tensor_name)
+            with self.cache_lock:
+                if tensor_name not in self._tensor_cache:
+                    if len(self._cache_order) >= self._max_cached_tensors:
+                        evict = self._cache_order.pop(0)
+                        self._tensor_cache.pop(evict, None)
+                        self.tensor_locks.pop(evict, None)
+                    self._tensor_cache[tensor_name] = raw_bytes
+                    self._cache_order.append(tensor_name)
             return raw_bytes
 
     def read(self, offset: int, size: int) -> bytes:
