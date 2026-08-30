@@ -26,3 +26,7 @@ htmlcov/
 # Temporary and Scratch files
 *.tmp*
 *.syndiff.tmp*
+
+# Agent / AI context
+claude.md
+CLAUDE.md
