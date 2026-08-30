@@ -15,6 +15,9 @@ from synapsefs.alignment.engine import (
 )
 from synapsefs.core.compression import compress_residual, decompress_residual
 
+class SchemaMismatchError(Exception):
+    pass
+
 MAGIC = b"SYNDIFF\x01"
 
 def create_diff_artifact(
@@ -68,9 +71,18 @@ def create_diff_artifact(
         target_names = reader_target.get_tensor_names()
         raw_header_str = reader_target.get_raw_header_bytes().decode("utf-8")
         
+        base_names = reader_base.get_tensor_names()
+        
         for name in target_names:
+            if name not in base_names:
+                raise SchemaMismatchError(f"Tensor '{name}' not found in base checkpoint.")
             t_base = reader_base.get_tensor(name)
             t_target = reader_target.get_tensor(name)
+            if t_base.shape != t_target.shape or t_base.dtype != t_target.dtype:
+                raise SchemaMismatchError(
+                    f"Schema mismatch for tensor '{name}': base is {t_base.shape} {t_base.dtype}, "
+                    f"target is {t_target.shape} {t_target.dtype}"
+                )
             
             total_raw_bytes += t_target.numel() * t_target.element_size()
             

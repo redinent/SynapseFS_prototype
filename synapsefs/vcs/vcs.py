@@ -169,6 +169,7 @@ class SynapseVCS:
         if parent_hash:
             parent_commit = self.store.load_commit(parent_hash)
             parent_tree = self.store.load_tree(parent_commit.tree_hash)
+            entries = dict(parent_tree.entries)
             
         for path in file_paths:
             name = os.path.basename(path)

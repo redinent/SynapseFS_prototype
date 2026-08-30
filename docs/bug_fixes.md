@@ -250,5 +250,32 @@ standalone runner, not a pytest module; unrelated and pre-existing.)
   flatten boundary is left unlinked instead of being linked to the wrong layer, so
   compression is merely suboptimal, never incorrect — but such models do not yet get the
   benefit of the fix. A real fix means graph-based topology inference (or `config.json`).
-* **int64 pass-through** (`num_batches_tracked`) is unchanged; the tests here use
+* **int64 pass-through** (`num_batches_tracked`) is unchanged; the tests tests here use
   float-only state dicts. Via the VCS this still degrades to a full-blob fallback.
+
+## Bug 7 (H5): `zlib` imported only when `zstandard` is absent
+
+### Description
+If `zstandard` was not installed, the system fell back to `zlib`. However, `import zlib` was placed inside an error-handling block, causing a `NameError` crash whenever the fallback path was executed.
+
+### Resolution
+This issue has been **fixed**.
+In `synapsefs/core/compression.py`, `import zlib` was moved to the top of the file so it is unconditionally available.
+
+## Bug M4: Committing a subset of files silently deletes the rest
+
+### Description
+Running a commit with a specific subset of files created a new repository tree containing *only* those files, silently erasing all other files from the active repository snapshot.
+
+### Resolution
+This issue has been **fixed**.
+In `synapsefs/vcs/vcs.py`, the `commit()` function now loads the parent commit's file tree and copies its entries *before* updating it with the newly committed files, preserving the rest of the repository.
+
+## Bug M10: Schema divergence raises raw errors
+
+### Description
+Diffing two unalignable models (with completely different architectures or tensor shapes) caused raw, confusing `KeyError` or `RuntimeError` crashes deep in the system.
+
+### Resolution
+This issue has been **fixed**.
+In `synapsefs/core/artifact.py`, the `create_diff_artifact` function now proactively verifies that every tensor in the target checkpoint exists in the base checkpoint and that their shapes and data types match exactly. If they do not, it raises a clean, readable `SchemaMismatchError`.
