@@ -29,7 +29,7 @@ def get_peak_vram_mb() -> float:
         return torch.cuda.max_memory_allocated() / (1024.0 * 1024.0)
     return 0.0
 
-def generate_synthetic_checkpoint(file_path: str, layer_dims: list, dtype=torch.float16) -> Dict[str, torch.Tensor]:
+def generate_synthetic_checkpoint(file_path: str, layer_dims: list, dtype=torch.float16) -> dict[str, torch.Tensor]:
     """Generates and writes a synthetic safetensors checkpoint to disk."""
     tensors = {}
     total_params = 0

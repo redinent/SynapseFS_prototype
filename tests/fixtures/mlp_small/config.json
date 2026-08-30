@@ -1,0 +1,6 @@
+{
+  "architecture": "mlp",
+  "size": "small",
+  "dtype": "float16",
+  "total_params": 2088936
+}

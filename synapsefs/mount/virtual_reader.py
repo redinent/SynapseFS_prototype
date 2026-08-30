@@ -68,7 +68,8 @@ class VirtualSafetensorsReader:
         self.total_size = self.header_total_len + max_end
         self._tensor_cache: Dict[str, bytes] = {}
         self._cache_order = []
-        self._max_cached_tensors = 8
+        self._max_cache_bytes = 256 * 1024 * 1024  # 256 MB default limit
+        self._current_cache_bytes = 0
 
     def _get_tensor_bytes(self, tensor_name: str) -> bytes:
         with self.cache_lock:
@@ -118,12 +119,17 @@ class VirtualSafetensorsReader:
             # Manage LRU cache
             with self.cache_lock:
                 if tensor_name not in self._tensor_cache:
-                    if len(self._cache_order) >= self._max_cached_tensors:
+                    tensor_size = len(raw_bytes)
+                    # Evict oldest tensors until we have enough space (or the cache is empty)
+                    while self._cache_order and (self._current_cache_bytes + tensor_size > self._max_cache_bytes):
                         evict = self._cache_order.pop(0)
-                        self._tensor_cache.pop(evict, None)
+                        evicted_bytes = self._tensor_cache.pop(evict)
+                        self._current_cache_bytes -= len(evicted_bytes)
                         self.tensor_locks.pop(evict, None)
+                        
                     self._tensor_cache[tensor_name] = raw_bytes
                     self._cache_order.append(tensor_name)
+                    self._current_cache_bytes += tensor_size
             return raw_bytes
 
     def read(self, offset: int, size: int) -> bytes:

@@ -6,6 +6,7 @@ import time
 import struct
 import json
 import threading
+import mmap
 from typing import Dict, Optional, Any
 from synapsefs.vcs.vcs import SynapseVCS
 from synapsefs.mount.virtual_reader import VirtualSafetensorsReader
@@ -33,36 +34,47 @@ class SynapseFuseOperations(Operations):
         
         self.readers: Dict[str, VirtualSafetensorsReader] = {}
         self.files_meta: Dict[str, int] = {}
+        self.mapped_files = [] # Keep file objects and mmaps alive
         self._init_virtual_readers()
+
+    def __del__(self):
+        for f, mm in self.mapped_files:
+            try:
+                mm.close()
+                f.close()
+            except: pass
 
     def _init_virtual_readers(self):
         for filename, entry in self.tree.entries.items():
+            blob_path = self.vcs.backend.get_path(entry.hash)
+            f = open(blob_path, 'rb')
+            mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+            self.mapped_files.append((f, mm))
+            blob_data_view = memoryview(mm)
+            
             if entry.blob_type == "full":
-                blob_data = self.vcs.backend.read(entry.hash)
-                reader = VirtualSafetensorsReader("", full_blob_bytes=blob_data)
+                reader = VirtualSafetensorsReader("", full_blob_bytes=blob_data_view)
                 self.readers[filename] = reader
                 self.files_meta[filename] = reader.total_size
             elif entry.blob_type == "syndiff":
-                # Load syndiff payload
-                diff_data = self.vcs.backend.read(entry.hash)
-                
-                magic = diff_data[:8]
+                # Load syndiff payload metadata via memoryview
+                magic = blob_data_view[:8].tobytes()
                 if magic != b"SYNDIFF\x01":
                     raise ValueError(f"Invalid syndiff container magic: {magic}")
                     
-                header_len = struct.unpack('<Q', diff_data[8:16])[0]
-                diff_meta = json.loads(diff_data[16:16 + header_len].decode('utf-8'))
+                header_len = struct.unpack('<Q', blob_data_view[8:16].tobytes())[0]
+                diff_meta = json.loads(blob_data_view[16:16 + header_len].tobytes().decode('utf-8'))
                 
                 target_schema_raw = diff_meta["target_header_raw"]
                 permutations = diff_meta.get("permutations", {})
                 
-                # Extract diff payloads map
+                # Extract diff payloads map as memoryviews
                 diff_payload_map = {}
                 cur_offset = 16 + header_len
                 for t_entry in diff_meta["tensor_entries"]:
                     name = t_entry["name"]
                     comp_len = t_entry["comp_len"]
-                    diff_payload_map[name] = diff_data[cur_offset:cur_offset + comp_len]
+                    diff_payload_map[name] = blob_data_view[cur_offset:cur_offset + comp_len]
                     cur_offset += comp_len
                     
                 # Setup base checkpoint reader path

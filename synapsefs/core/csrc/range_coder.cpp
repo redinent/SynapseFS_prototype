@@ -8,6 +8,21 @@
 #include <thread>
 #include <functional>
 
+#ifdef _MSC_VER
+#include <intrin.h>
+static inline int clz_uint32(uint32_t x) {
+    unsigned long index;
+    if (_BitScanReverse(&index, x)) {
+        return 31 - index;
+    }
+    return 32;
+}
+#else
+static inline int clz_uint32(uint32_t x) {
+    return __builtin_clz(x);
+}
+#endif
+
 using namespace std;
 
 class RangeEncoder {
@@ -156,7 +171,7 @@ py::bytes encode_cxx(torch::Tensor t_int_delta) {
         } else {
             bool is_pos = (val > 0);
             uint32_t mag = is_pos ? (uint32_t)val : (0u - (uint32_t)val);
-            int msb = 32 - __builtin_clz(mag); 
+            int msb = 32 - clz_uint32(mag); 
             symbols[i] = is_pos ? msb : (32 + msb);
             freqs[symbols[i]]++;
             raw_bits_vec[i] = mag & ((1u << (msb - 1)) - 1);
@@ -409,7 +424,7 @@ static inline uint8_t get_fmpp_symbol(int32_t val, int& out_raw_bits_len, uint32
     }
     bool is_pos = (val > 0);
     uint32_t mag = is_pos ? (uint32_t)val : (0u - (uint32_t)val);
-    int msb = 32 - __builtin_clz(mag);
+    int msb = 32 - clz_uint32(mag);
     if (msb == 1) {
         out_raw_bits_len = 0;
         out_raw_bits = 0;
