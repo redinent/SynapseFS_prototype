@@ -1,5 +1,6 @@
 import os
 import json
+import hashlib
 import urllib.request
 import urllib.parse
 from http.server import HTTPServer, BaseHTTPRequestHandler
@@ -102,6 +103,9 @@ class SynapseSyncClient:
             with urllib.request.urlopen(req) as resp:
                 blob_data = resp.read()
                 # Verify SHA256 matches content address
+                actual_hash = hashlib.sha256(blob_data).hexdigest()
+                if actual_hash != obj_hash:
+                    raise ValueError(f"Hash mismatch on sync: expected {obj_hash}, got {actual_hash}")
                 self.vcs.backend.write(blob_data)
                 transferred_bytes += len(blob_data)
                 

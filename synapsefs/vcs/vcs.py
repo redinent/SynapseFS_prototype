@@ -190,8 +190,7 @@ class SynapseVCS:
                     raw_size = os.path.getsize(path)
 
                     if diff_size < raw_size * self.ANCHOR_RATIO_THRESHOLD:
-                        with open(diff_path, 'rb') as f:
-                            blob_hash = self.store.save_blob(f.read())
+                        blob_hash = self.store.save_blob_from_path(diff_path)
                         entries[name] = TreeEntry(hash=blob_hash, blob_type="syndiff",
                                                   base_commit=anchor_hash)
                         os.remove(diff_path)
@@ -213,8 +212,7 @@ class SynapseVCS:
             # Full blob: first commit of this file, a new file, an unalignable or
             # failed diff, or a deliberate re-anchor. This commit becomes the anchor
             # for subsequent deltas of this file.
-            with open(path, 'rb') as f:
-                blob_hash = self.store.save_blob(f.read())
+            blob_hash = self.store.save_blob_from_path(path)
             entries[name] = TreeEntry(hash=blob_hash, blob_type="full", base_commit=None)
         
         tree = Tree(entries=entries)
@@ -249,10 +247,7 @@ class SynapseVCS:
             raise ValueError(f"File {filename} not in commit {commit_hash}")
 
         if entry.blob_type == "full":
-            blob_data = self.backend.read(entry.hash)
-            self.store._verify_hash(blob_data, entry.hash)
-            with open(out_path, 'wb') as f:
-                f.write(blob_data)
+            self.store.load_blob_to_path(entry.hash, out_path)
         elif entry.blob_type == "syndiff":
             if not entry.base_commit:
                 raise ValueError(f"syndiff entry for {filename} missing base_commit")
@@ -260,11 +255,8 @@ class SynapseVCS:
             base_path = os.path.join(self.backend.tmp_dir, f"base_{entry.base_commit}_{filename}")
             self._checkout_file(entry.base_commit, filename, base_path)
             
-            diff_data = self.backend.read(entry.hash)
-            self.store._verify_hash(diff_data, entry.hash)
             diff_path = os.path.join(self.backend.tmp_dir, f"diff_{entry.hash}")
-            with open(diff_path, 'wb') as f:
-                f.write(diff_data)
+            self.store.load_blob_to_path(entry.hash, diff_path)
                 
             from synapsefs.core.artifact import apply_diff_artifact
             apply_diff_artifact(base_path, diff_path, out_path)

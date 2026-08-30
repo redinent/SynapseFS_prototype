@@ -8,6 +8,17 @@ from typing import Dict, List, Tuple, Optional
 class TensorAxis:
     tensor_name: str
     axis: int
+    block_size: int = 1
+    """
+    Number of contiguous slots this axis dedicates to a single group element.
+
+    ``1`` for ordinary axes (one row/column per channel or neuron). Greater than 1
+    when a spatial map has been flattened into the axis: a conv layer with C output
+    channels feeding ``flatten -> linear`` occupies ``C * H * W`` columns of the
+    classifier weight, laid out channel-major (index ``c * H*W + s``). Permuting
+    channel ``c`` therefore has to move a whole block of ``H*W`` columns, so the
+    group permutation is expanded to a block permutation before it is applied.
+    """
 
 @dataclass
 class PermutationGroup:
@@ -37,10 +48,57 @@ def _extract_numbers(name: str) -> List[int]:
     nums = re.findall(r'\d+', name)
     return [int(n) for n in nums]
 
+def _depth_sort_key(name: str) -> Tuple[int, List[int]]:
+    """
+    Orders weights by inferred network depth.
+
+    Sorting on the embedded integers alone puts digit-less names *first*, because an empty
+    list compares smallest. Classifier heads are conventionally digit-less (`fc.weight`,
+    `classifier.weight`, `head.weight`), so they were being treated as the first layer and
+    the layer feeding them never found a successor -- which also suppresses the
+    conv -> flatten -> linear link for the most common CNN naming convention.
+    Digit-less names therefore sort last, keeping their relative order (stable sort).
+    """
+    nums = _extract_numbers(name)
+    return (1, []) if not nums else (0, nums)
+
 def _get_prefix(name: str) -> str:
     """Extracts the prefix of the layer (e.g., 'layer.1.conv1.weight' -> 'layer.1.conv1')"""
     parts = name.split('.')
     return '.'.join(parts[:-1]) if len(parts) > 1 else name
+
+def _infer_flatten_block_size(
+    cur_shape: Tuple[int, ...],
+    next_shape: Tuple[int, ...],
+    out_dim: int
+) -> int:
+    """
+    Detects a ``conv2d -> flatten -> linear`` boundary and returns the spatial block size.
+
+    Returns the number of flattened spatial slots (H*W) that each output channel of the
+    conv layer occupies in the following linear layer's input axis, or 0 when the two
+    layers are not separated by a flatten.
+
+    The signature is: the producer is 4D (Conv2d), the consumer is 2D (Linear), and the
+    consumer's ``in_features`` is a strict multiple of the producer's ``out_channels``.
+    Inference is deliberately shape-only (never config-derived) so that the encode and
+    decode paths, which each re-derive the groups independently, can never disagree about
+    the layout.
+
+    A strict multiple is weaker evidence than an exact match, so the caller additionally
+    requires the producer to be the deepest conv in the model: if the depth ordering is
+    unreliable (see `_depth_sort_key`) it is better to leave the boundary unlinked than to
+    block-permute the wrong pair of layers.
+    """
+    if len(cur_shape) != 4 or len(next_shape) != 2:
+        return 0
+    next_in = next_shape[1]
+    if out_dim <= 0 or next_in <= out_dim:
+        return 0
+    if next_in % out_dim != 0:
+        return 0
+    return next_in // out_dim
+
 
 def infer_permutation_groups(tensor_shapes: Dict[str, Tuple[int, ...]], config: Optional[dict] = None) -> List[PermutationGroup]:
     """
@@ -56,9 +114,14 @@ def infer_permutation_groups(tensor_shapes: Dict[str, Tuple[int, ...]], config: 
     main_weights = [w for w in weights_nd if 'downsample' not in w and 'shortcut' not in w]
     shortcut_weights = [w for w in weights_nd if 'downsample' in w or 'shortcut' in w]
     
-    main_weights.sort(key=_extract_numbers)
-    shortcut_weights.sort(key=_extract_numbers)
-    
+    main_weights.sort(key=_depth_sort_key)
+    shortcut_weights.sort(key=_depth_sort_key)
+
+    # The flatten always sits behind the last conv, so only that conv may claim a
+    # block-structured link into a linear layer.
+    conv_weights = [w for w in main_weights if len(tensor_shapes[w]) == 4]
+    deepest_conv = conv_weights[-1] if conv_weights else None
+
     # 1D parameters (biases, running stats, affine scales)
     params_1d = {k: shape[0] for k, shape in tensor_shapes.items() if len(shape) == 1}
     assigned_1d = set()
@@ -105,7 +168,13 @@ def infer_permutation_groups(tensor_shapes: Dict[str, Tuple[int, ...]], config: 
             next_shape = tensor_shapes[next_w]
             if next_shape[1] == out_dim:
                 group.axes.append(TensorAxis(next_w, 1))
-                
+            elif w_name == deepest_conv:
+                # conv -> flatten -> linear: the classifier's input axis holds H*W
+                # contiguous columns per channel, so link it as a block axis.
+                block = _infer_flatten_block_size(shape, next_shape, out_dim)
+                if block:
+                    group.axes.append(TensorAxis(next_w, 1, block_size=block))
+
         groups_map[w_name] = group
 
     # 2. Lock shortcut / downsample branches to block output & input groups

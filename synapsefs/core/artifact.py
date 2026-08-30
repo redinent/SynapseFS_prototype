@@ -10,6 +10,7 @@ from synapsefs.io.safetensors_stream import LazySafetensorsReader, file_sha256
 from synapsefs.alignment.engine import (
     align_models_pcd_streaming,
     apply_permutation_to_tensor,
+    build_axis_group_index,
     UnalignableCheckpointsError
 )
 from synapsefs.core.compression import compress_residual, decompress_residual
@@ -50,12 +51,9 @@ def create_diff_artifact(
         strict_alignable=strict_alignable
     )
     
-    # Map (tensor_name, axis) -> group_id
-    tensor_axis_to_group = {}
-    for g in groups:
-        for ax in g.axes:
-            tensor_axis_to_group[(ax.tensor_name, ax.axis)] = g.group_id
-            
+    # Map (tensor_name, axis) -> (group_id, block_size)
+    tensor_axis_to_group = build_axis_group_index(groups)
+
     # 3. Stream tensors, align target to base, compress residual, and write payload
     temp_payload_path = output_diff_path + ".tmp_payload"
     tensor_entries = []
@@ -81,8 +79,8 @@ def create_diff_artifact(
             for axis in (0, 1):
                 key = (name, axis)
                 if key in tensor_axis_to_group:
-                    gid = tensor_axis_to_group[key]
-                    t_aligned = apply_permutation_to_tensor(t_aligned, perms[gid], axis)
+                    gid, block = tensor_axis_to_group[key]
+                    t_aligned = apply_permutation_to_tensor(t_aligned, perms[gid], axis, block)
                     
             # Compress residual using FM++
             comp_delta = compress_residual(t_aligned, t_base, method=method)
@@ -161,11 +159,8 @@ def apply_diff_artifact(
         target_schema = json.loads(container_header["target_header_raw"])
         target_shapes = {k: tuple(v["shape"]) for k, v in target_schema.items() if k != "__metadata__"}
         groups = infer_permutation_groups(target_shapes)
-        tensor_axis_to_group = {}
-        for g in groups:
-            for ax in g.axes:
-                tensor_axis_to_group[(ax.tensor_name, ax.axis)] = g.group_id
-                
+        tensor_axis_to_group = build_axis_group_index(groups)
+
         # Write reconstructed safetensors file
         # First write target safetensors header length and raw header bytes
         with open(output_target_checkpoint_path, "wb") as f_out, \
@@ -189,8 +184,8 @@ def apply_diff_artifact(
                 for axis in (1, 0): # invert in reverse order
                     key = (name, axis)
                     if key in tensor_axis_to_group:
-                        gid = tensor_axis_to_group[key]
-                        t_target = apply_permutation_to_tensor(t_target, inv_perms[gid], axis)
+                        gid, block = tensor_axis_to_group[key]
+                        t_target = apply_permutation_to_tensor(t_target, inv_perms[gid], axis, block)
                         
                 # Write tensor binary data
                 t_contig = t_target.contiguous()

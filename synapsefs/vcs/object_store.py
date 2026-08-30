@@ -20,6 +20,12 @@ class ObjectStore:
         self._verify_hash(data, obj_hash)
         return data
 
+    def save_blob_from_path(self, file_path: str) -> str:
+        return self.backend.write_from_path(file_path)
+
+    def load_blob_to_path(self, obj_hash: str, dest_path: str):
+        self.backend.read_to_path(obj_hash, dest_path)
+
     def save_tree(self, tree: Tree) -> str:
         data = json.dumps(asdict(tree), sort_keys=True).encode('utf-8')
         return self.backend.write(data)

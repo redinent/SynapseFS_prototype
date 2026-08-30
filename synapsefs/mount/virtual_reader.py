@@ -7,7 +7,7 @@ import threading
 from typing import Dict, Tuple, Optional, Any
 from synapsefs.io.safetensors_stream import LazySafetensorsReader
 from synapsefs.core.compression import decompress_residual
-from synapsefs.alignment.engine import apply_permutation_to_tensor
+from synapsefs.alignment.engine import apply_permutation_to_tensor, build_axis_group_index
 from synapsefs.parser.topology import infer_permutation_groups
 
 class VirtualSafetensorsReader:
@@ -49,10 +49,7 @@ class VirtualSafetensorsReader:
         # Map tensor axes to permutation group IDs
         target_shapes = {k: tuple(v["shape"]) for k, v in self.schema.items() if k != "__metadata__"}
         groups = infer_permutation_groups(target_shapes)
-        self.tensor_axis_to_group = {}
-        for g in groups:
-            for ax in g.axes:
-                self.tensor_axis_to_group[(ax.tensor_name, ax.axis)] = g.group_id
+        self.tensor_axis_to_group = build_axis_group_index(groups)
         
         # Calculate tensor offset ranges relative to 8 + header_len
         self.tensor_ranges = {}
@@ -123,9 +120,11 @@ class VirtualSafetensorsReader:
             for axis in (1, 0): # invert in reverse order
                 key = (tensor_name, axis)
                 if key in self.tensor_axis_to_group:
-                    gid = self.tensor_axis_to_group[key]
+                    gid, block = self.tensor_axis_to_group[key]
                     if gid in self.inv_perms:
-                        t_target = apply_permutation_to_tensor(t_target, self.inv_perms[gid], axis)
+                        t_target = apply_permutation_to_tensor(
+                            t_target, self.inv_perms[gid], axis, block
+                        )
             
             t_contig = t_target.contiguous()
             if t_contig.dtype == torch.bfloat16:

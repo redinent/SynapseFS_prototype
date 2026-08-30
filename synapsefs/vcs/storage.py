@@ -14,6 +14,12 @@ class StorageBackend(ABC):
     @abstractmethod
     def exists(self, obj_hash: str) -> bool: pass
 
+    @abstractmethod
+    def write_from_path(self, source_path: str) -> str: pass
+    
+    @abstractmethod
+    def read_to_path(self, obj_hash: str, dest_path: str): pass
+
 class LocalAtomicStorage(StorageBackend):
     """Concrete implementation ensuring crash-resilient local disk I/O."""
     def __init__(self, base_dir: str):
@@ -56,6 +62,59 @@ class LocalAtomicStorage(StorageBackend):
             raise FileNotFoundError(f"Object not found: {obj_hash}")
         with open(path, 'rb') as f:
             return f.read()
+
+    def write_from_path(self, source_path: str) -> str:
+        h = hashlib.sha256()
+        fd, tmp_path = tempfile.mkstemp(dir=self.tmp_dir)
+        try:
+            with open(source_path, 'rb') as src, os.fdopen(fd, 'wb') as dst:
+                while chunk := src.read(65536):
+                    h.update(chunk)
+                    dst.write(chunk)
+                dst.flush()
+                os.fsync(dst.fileno())
+            
+            obj_hash = h.hexdigest()
+            target_path = self._get_path(obj_hash)
+            if self.exists(obj_hash):
+                os.remove(tmp_path)
+                return obj_hash
+                
+            os.makedirs(os.path.dirname(target_path), exist_ok=True)
+            os.replace(tmp_path, target_path)
+            return obj_hash
+        except Exception:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+            raise
+
+    def read_to_path(self, obj_hash: str, dest_path: str):
+        path = self._get_path(obj_hash)
+        if not os.path.exists(path):
+            raise FileNotFoundError(f"Object not found: {obj_hash}")
+        
+        h = hashlib.sha256()
+        dest_dir = os.path.dirname(dest_path)
+        if dest_dir:
+            os.makedirs(dest_dir, exist_ok=True)
+        
+        fd, tmp_path = tempfile.mkstemp(dir=self.tmp_dir)
+        try:
+            with open(path, 'rb') as src, os.fdopen(fd, 'wb') as dst:
+                while chunk := src.read(65536):
+                    h.update(chunk)
+                    dst.write(chunk)
+                dst.flush()
+                os.fsync(dst.fileno())
+            
+            if h.hexdigest() != obj_hash:
+                raise ValueError(f"CORRUPTION DETECTED: Hash mismatch for {obj_hash}")
+                
+            os.replace(tmp_path, dest_path)
+        except Exception:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+            raise
 
     def verify_blob_streaming(self, obj_hash: str) -> bool:
         """
