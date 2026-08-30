@@ -112,7 +112,7 @@ def align_models_pcd(
                 continue
                 
             M = compute_group_similarity_matrix(model_a, b_current, g)
-            new_p = align_hungarian(-M, maximize=False)
+            new_p = align_hungarian(-M.cpu(), maximize=False).to(device)
             
             identity = torch.arange(g.size, device=new_p.device)
             if not torch.equal(new_p, identity):
@@ -158,14 +158,18 @@ def align_models_pcd_streaming(
     groups: List[PermutationGroup],
     max_iters: int = 10,
     confidence_threshold: float = 0.40,
-    strict_alignable: bool = False
+    strict_alignable: bool = False,
+    device: Optional[torch.device] = None
 ) -> Tuple[Dict[str, torch.Tensor], Dict[str, float]]:
     """
     Out-of-core Permutation Coordinate Descent (PCD / SOBLAP).
-    Streams layer pairs sequentially from disk via LazySafetensorsReader without loading
-    the full checkpoint into memory at once. Fits strictly within memory limits (<500MB peak RAM).
+    Streams layer pairs sequentially from disk via LazySafetensorsReader into VRAM/RAM.
+    Leverages GPU CUDA Tensor Cores if available for matrix multiplication.
+    Fits strictly within memory limits (<500MB peak RAM/VRAM).
     """
-    device = torch.device("cpu")
+    if device is None:
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        
     perms = {g.group_id: torch.arange(g.size, device=device) for g in groups}
     
     # Map each (tensor_name, axis) to its owner group_id for fast lookup
@@ -190,9 +194,9 @@ def align_models_pcd_streaming(
                 M = torch.zeros((N, N), dtype=torch.float32, device=device)
                 
                 for ax in g.axes:
-                    # Stream only this tensor pair from disk
-                    ta = reader_a.get_tensor(ax.tensor_name).float()
-                    tb = reader_b.get_tensor(ax.tensor_name).float()
+                    # Stream this tensor pair and stage on device
+                    ta = reader_a.get_tensor(ax.tensor_name).to(device).float()
+                    tb = reader_b.get_tensor(ax.tensor_name).to(device).float()
                     
                     # Apply any active permutations on the OTHER axes of tb
                     other_axis = 1 if ax.axis == 0 else 0
@@ -221,7 +225,7 @@ def align_models_pcd_streaming(
                             
                     del ta, tb
                     
-                new_p = align_hungarian(-M, maximize=False)
+                new_p = align_hungarian(-M.cpu(), maximize=False).to(device)
                 if not torch.equal(new_p, perms[g.group_id]):
                     any_changed = True
                     perms[g.group_id] = new_p
@@ -230,7 +234,7 @@ def align_models_pcd_streaming(
                 converged = True
                 break
                 
-        # Out-of-core streaming evaluation of correlation and L2 reduction
+        # Out-of-core streaming evaluation of correlation and L2 reduction on device
         tot_inner = 0.0
         norm_a_sq = 0.0
         norm_b_sq = 0.0
@@ -239,8 +243,8 @@ def align_models_pcd_streaming(
         
         all_tensor_names = reader_a.get_tensor_names()
         for name in all_tensor_names:
-            ta = reader_a.get_tensor(name).float()
-            tb_orig = reader_b.get_tensor(name).float()
+            ta = reader_a.get_tensor(name).to(device).float()
+            tb_orig = reader_b.get_tensor(name).to(device).float()
             
             init_dist_sq += torch.norm(ta - tb_orig).item()**2
             
@@ -276,7 +280,11 @@ def align_models_pcd_streaming(
             "correlation": avg_corr,
             "is_alignable": is_alignable,
             "iterations": actual_iters,
-            "converged": converged
+            "converged": converged,
+            "device": str(device)
         }
         
-        return perms, metrics
+        # Return perms as CPU tensors for serialization
+        perms_cpu = {gid: p.cpu() for gid, p in perms.items()}
+        return perms_cpu, metrics
+
