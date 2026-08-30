@@ -30,3 +30,5 @@ htmlcov/
 # Agent / AI context
 claude.md
 CLAUDE.md
+
+.gitignore
