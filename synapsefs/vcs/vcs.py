@@ -15,6 +15,19 @@ class SynapseVCS:
     """
     
     SYNAPSE_DIR = ".synapsefs"
+
+    # ---- Delta storage policy -------------------------------------------------
+    # A .syndiff is always taken against an *anchor* commit that stores the file as
+    # a full blob, never against the immediate parent. Every reconstruction is then
+    # exactly one hop (anchor + one delta) instead of walking a parent chain whose
+    # cost grows linearly with history length.
+    #
+    # If a delta grows past ANCHOR_RATIO_THRESHOLD of the raw checkpoint the file is
+    # re-anchored (stored full again), which bounds delta size as a model drifts
+    # away from its anchor. 0.70 sits above the measured saturation point for
+    # realistic fine-tuning drift and below the point where a delta stops paying for
+    # itself. See docs/storage_and_mount_design.md for the measurements.
+    ANCHOR_RATIO_THRESHOLD = 0.70
     
     def __init__(self, repo_dir: str):
         self.repo_dir = os.path.abspath(repo_dir)
@@ -103,6 +116,45 @@ class SynapseVCS:
     # ==========================================
     # COMMIT
     # ==========================================
+
+    def _find_anchor(self, start_commit: Optional[str], filename: str) -> Optional[str]:
+        """
+        Walk `base_commit` links back from `start_commit` until reaching the commit
+        that stores `filename` as a full blob, and return that commit's hash.
+
+        For anchored repositories this terminates in one step, because a syndiff's
+        base_commit already points at the anchor. For legacy parent-chained
+        repositories it walks the chain, which is exactly what lets the next commit
+        re-anchor onto a real full blob. Returns None if the file has no full-blob
+        ancestor (e.g. it does not exist in this history).
+        """
+        seen = set()
+        current = start_commit
+        while current and current not in seen:
+            seen.add(current)
+            try:
+                tree = self.store.load_tree(self.store.load_commit(current).tree_hash)
+            except (FileNotFoundError, ValueError):
+                return None
+            entry = tree.entries.get(filename)
+            if entry is None:
+                return None
+            if entry.blob_type == "full":
+                return current
+            current = entry.base_commit
+        return None
+
+    def _anchor_blob_path(self, anchor_hash: str, filename: str) -> str:
+        """
+        On-disk path of the anchor's checkpoint, read directly from the object store.
+
+        A `full` blob is byte-identical to the original .safetensors file, so the
+        differ can stream from it in place -- no temporary copy is made, which is
+        what keeps committing a multi-gigabyte checkpoint from doubling its disk and
+        RAM cost. The path is read-only as far as the differ is concerned.
+        """
+        anchor_tree = self.store.load_tree(self.store.load_commit(anchor_hash).tree_hash)
+        return self.backend.get_path(anchor_tree.entries[filename].hash)
     
     def commit(self, file_paths: List[str], message: str) -> str:
         """
@@ -121,31 +173,46 @@ class SynapseVCS:
         for path in file_paths:
             name = os.path.basename(path)
             
+            anchor_hash = None
             if name.endswith(".safetensors") and parent_tree and name in parent_tree.entries:
-                parent_file_path = os.path.join(self.backend.tmp_dir, f"base_{name}")
+                anchor_hash = self._find_anchor(parent_hash, name)
+
+            if anchor_hash is not None:
                 diff_path = os.path.join(self.backend.tmp_dir, f"diff_{name}")
-                
                 try:
-                    self._checkout_file(parent_hash, name, parent_file_path)
-                    
+                    # Stream straight out of the anchor's stored blob: no temp copy.
+                    anchor_blob_path = self._anchor_blob_path(anchor_hash, name)
+
                     from synapsefs.core.artifact import create_diff_artifact
-                    create_diff_artifact(parent_file_path, path, diff_path)
-                    
-                    with open(diff_path, 'rb') as f:
-                        blob_hash = self.store.save_blob(f.read())
-                    entries[name] = TreeEntry(hash=blob_hash, blob_type="syndiff", base_commit=parent_hash)
-                    
-                    if os.path.exists(parent_file_path): os.remove(parent_file_path)
-                    if os.path.exists(diff_path): os.remove(diff_path)
-                    continue
-                    
+                    create_diff_artifact(anchor_blob_path, path, diff_path)
+
+                    diff_size = os.path.getsize(diff_path)
+                    raw_size = os.path.getsize(path)
+
+                    if diff_size < raw_size * self.ANCHOR_RATIO_THRESHOLD:
+                        with open(diff_path, 'rb') as f:
+                            blob_hash = self.store.save_blob(f.read())
+                        entries[name] = TreeEntry(hash=blob_hash, blob_type="syndiff",
+                                                  base_commit=anchor_hash)
+                        os.remove(diff_path)
+                        continue
+
+                    # The delta has drifted too far from its anchor to be worth
+                    # storing; fall through and re-anchor this file as a full blob.
+                    print(f"Note: delta for {name} is {diff_size / raw_size * 100:.1f}% of the "
+                          f"checkpoint (threshold {self.ANCHOR_RATIO_THRESHOLD * 100:.0f}%); "
+                          f"re-anchoring as a full blob.")
+                    os.remove(diff_path)
+
                 except Exception as e:
-                    # Fallback to full file on error (e.g., topology divergence, fake test data)
+                    # Fallback to full file on error (e.g. topology divergence,
+                    # unalignable checkpoints, non-float dtypes, fake test data).
                     print(f"Warning: Failed to create diff artifact for {name}, falling back to full blob. Error: {e}")
-                    if os.path.exists(parent_file_path): os.remove(parent_file_path)
                     if os.path.exists(diff_path): os.remove(diff_path)
-            
-            # Full file fallback
+
+            # Full blob: first commit of this file, a new file, an unalignable or
+            # failed diff, or a deliberate re-anchor. This commit becomes the anchor
+            # for subsequent deltas of this file.
             with open(path, 'rb') as f:
                 blob_hash = self.store.save_blob(f.read())
             entries[name] = TreeEntry(hash=blob_hash, blob_type="full", base_commit=None)

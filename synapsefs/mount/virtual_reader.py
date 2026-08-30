@@ -71,6 +71,23 @@ class VirtualSafetensorsReader:
         self._max_cache_bytes = 256 * 1024 * 1024  # 256 MB default limit
         self._current_cache_bytes = 0
 
+    @staticmethod
+    def _as_bytes(buf) -> bytes:
+        """
+        Normalise a payload buffer to a real `bytes` object.
+
+        The FUSE layer hands us `memoryview` slices over an mmap'd .syndiff blob so
+        that nothing is copied at mount time. The C++ range coders are bound with
+        pybind11 `py::bytes` parameters and reject `memoryview`, so the conversion
+        has to happen at the point of use -- never eagerly over the whole payload
+        map, which would defeat the lazy mmap.
+        """
+        if isinstance(buf, bytes):
+            return buf
+        if isinstance(buf, memoryview):
+            return buf.tobytes()
+        return bytes(buf)
+
     def _get_tensor_bytes(self, tensor_name: str) -> bytes:
         with self.cache_lock:
             if tensor_name in self._tensor_cache:
@@ -90,12 +107,12 @@ class VirtualSafetensorsReader:
             if self.base_reader and tensor_name in self.base_reader.header:
                 t_base = self.base_reader.get_tensor(tensor_name)
                 if tensor_name in self.diff_payload_map:
-                    compressed_bytes = self.diff_payload_map[tensor_name]
+                    compressed_bytes = self._as_bytes(self.diff_payload_map[tensor_name])
                     t_aligned = decompress_residual(compressed_bytes, t_base, method=self.method)
                 else:
                     t_aligned = t_base
             elif tensor_name in self.diff_payload_map:
-                compressed_bytes = self.diff_payload_map[tensor_name]
+                compressed_bytes = self._as_bytes(self.diff_payload_map[tensor_name])
                 dummy_base = torch.zeros(shape, dtype=getattr(torch, dtype_str.lower()))
                 t_aligned = decompress_residual(compressed_bytes, dummy_base, method=self.method)
             else:
@@ -139,7 +156,11 @@ class VirtualSafetensorsReader:
         req_len = end_offset - offset
         
         if self.full_blob_bytes is not None:
-            return self.full_blob_bytes[offset:end_offset]
+            # fusepy passes this return value straight to ctypes.memmove, which needs a
+            # real bytes object. `full_blob_bytes` is a memoryview over an mmap (see
+            # fuse_mount), and slicing a memoryview yields another memoryview -- which
+            # raised ctypes.ArgumentError, surfacing as EIO on read() and SIGBUS on mmap().
+            return self._as_bytes(self.full_blob_bytes[offset:end_offset])
             
         out = bytearray(req_len)
         

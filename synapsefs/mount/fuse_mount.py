@@ -44,6 +44,44 @@ class SynapseFuseOperations(Operations):
                 f.close()
             except: pass
 
+    def _resolve_base_path(self, base_commit: str, filename: str) -> str:
+        """
+        Return a path whose tensors can be read lazily as the delta's base, without
+        reconstructing or copying the checkpoint.
+
+        Fast path -- always taken for anchored repositories. The base commit stores
+        the file as a `full` blob, and a full blob in the object store is
+        byte-identical to the original .safetensors file, so its content-addressed
+        path is handed back directly. Nothing is written and nothing is copied:
+        LazySafetensorsReader mmaps it and the kernel faults in only the pages that
+        are actually read. This is what keeps the mount compliant with clause 3.e
+        ("no pre-materialization").
+
+        Legacy path -- repositories written before the anchoring policy chain
+        syndiff -> syndiff -> ... -> full, so for an intermediate commit there is no
+        stored file to point at and the base genuinely has to be reconstructed. That
+        write is retained purely for backward compatibility; anchored repositories
+        never reach it. Re-committing such a checkpoint re-anchors it.
+        """
+        base_tree = self.vcs.store.load_tree(
+            self.vcs.store.load_commit(base_commit).tree_hash)
+        base_entry = base_tree.entries.get(filename)
+        if base_entry is None:
+            raise ValueError(
+                f"Base commit {base_commit[:12]} has no entry for '{filename}'")
+
+        if base_entry.blob_type == "full":
+            return self.vcs.backend.get_path(base_entry.hash)
+
+        legacy_path = os.path.join(
+            self.vcs.backend.tmp_dir, f"base_{base_commit}_{filename}")
+        print(f"Warning: '{filename}' at commit {base_commit[:12]} is a chained "
+              f"syndiff (legacy layout); reconstructing its base to {legacy_path}. "
+              f"Re-commit the file to re-anchor it and avoid this write.")
+        if not os.path.exists(legacy_path):
+            self.vcs._checkout_file(base_commit, filename, legacy_path)
+        return legacy_path
+
     def _init_virtual_readers(self):
         for filename, entry in self.tree.entries.items():
             blob_path = self.vcs.backend.get_path(entry.hash)
@@ -77,18 +115,17 @@ class SynapseFuseOperations(Operations):
                     diff_payload_map[name] = blob_data_view[cur_offset:cur_offset + comp_len]
                     cur_offset += comp_len
                     
-                # Setup base checkpoint reader path
+                # Resolve the base checkpoint WITHOUT materialising it (PS clause 3.e).
                 base_path = None
                 if entry.base_commit:
-                    base_path = os.path.join(self.vcs.backend.tmp_dir, f"base_{entry.base_commit}_{filename}")
-                    if not os.path.exists(base_path):
-                        self.vcs._checkout_file(entry.base_commit, filename, base_path)
-                        
+                    base_path = self._resolve_base_path(entry.base_commit, filename)
+
                 reader = VirtualSafetensorsReader(
                     target_schema_raw=target_schema_raw,
                     base_file_path=base_path,
                     diff_payload_map=diff_payload_map,
-                    permutations=permutations
+                    permutations=permutations,
+                    method=diff_meta.get("compression_method", "fmpp")
                 )
                 self.readers[filename] = reader
                 self.files_meta[filename] = reader.total_size
