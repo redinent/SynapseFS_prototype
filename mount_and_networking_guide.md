@@ -157,7 +157,10 @@ A `.safetensors` file has this layout:
 The `VirtualSafetensorsReader` doesn't store this file anywhere. Instead, it:
 1. **Precomputes the exact header bytes** (8-byte length prefix + JSON) from the stored metadata.
 2. **Reconstructs individual tensors on demand** when a read touches their byte range.
-3. **Caches recently-reconstructed tensors** in an LRU cache (up to 8 tensors).
+3. **Caches recently-reconstructed tensors** in an LRU cache — an earlier version capped
+   this at the last 8 tensors reconstructed, which is dangerous because a handful of
+   large tensors could still blow the RAM budget; it's now a hard **256 MB total byte
+   budget** regardless of how many tensors that holds.
 
 Here's how `read(offset, size)` works step by step:
 
@@ -176,7 +179,7 @@ Step 2: Does the read touch any tensor's data region?
 Step 3: Return the assembled bytes
 ```
 
-**The "no pre-materialization" rule** is satisfied because we never reconstruct the entire file at once. Each tensor is reconstructed individually, only when its byte range is actually requested. If PyTorch only reads tensor #5, tensors #0–4 are never decompressed.
+**The "no pre-materialization" rule** is satisfied because we never reconstruct the entire file at once. Each tensor is reconstructed individually, only when its byte range is actually requested. If PyTorch only reads tensor #5, tensors #0–4 are never decompressed. One caveat: this holds for repositories where the base is stored as a full blob (true for every commit made under the current, anchored storage policy — see `docs/storage_and_mount_design.md`). A "legacy" repository written before that policy existed can still have an intermediate base that is itself a chained diff; mounting a file at depth ≥ 2 in such a repository does still reconstruct that intermediate base to a temp file, with a warning. Re-committing the file re-anchors it and removes the exception.
 
 #### Thread Safety
 

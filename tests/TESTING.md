@@ -143,11 +143,17 @@ synapse merge experiment -m "merge experiment"
 synapse verify
 
 # Start sync server (on machine A)
-# (Requires implementing serve command in CLI)
-# synapse serve --port 8765
+synapse serve --port 8765 --allow-push
 
 # Pull from remote (on machine B)
-# synapse pull http://machineA:8765 --branch main
+synapse pull http://machineA:8765 --branch main
+
+# Push back to machine A (on machine B)
+synapse push http://machineA:8765 --branch main
+
+# Mount a commit/branch read-only
+synapse mount main /tmp/mnt_synapse --foreground
+synapse unmount /tmp/mnt_synapse
 ```
 
 ## Interpreting Results
@@ -181,4 +187,4 @@ Key metrics to watch:
 
 - **Alignment wall-clock time**: Should be < 30s for `small` fixtures, < 5min for `50M`.
 - **Verification throughput**: Should be > 100 MB/s on SSD.
-- **Compression ratio**: Printed during `diff_artifact_roundtrip` (lower is better; < 0.1 is excellent for fine-tuned checkpoints).
+- **Compression ratio**: Printed during `diff_artifact_roundtrip` (lower is better). In practice, expect roughly **35-45%** of the raw checkpoint size for typical fine-tuning drift with the default `fmpp` codec — not the sub-10% one might naively hope for, since the residual's compressibility is bounded by how much of the mantissa the fine-tuning step actually perturbed. See `docs/benchmark_results.md` for measured figures across model sizes.

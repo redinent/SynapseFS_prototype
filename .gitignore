@@ -31,4 +31,8 @@ htmlcov/
 claude.md
 CLAUDE.md
 
-.gitignore
+# Benchmarks & Results
+benchmark*.py
+benchmarks/
+benchmark/
+docs/benchmark_results.md

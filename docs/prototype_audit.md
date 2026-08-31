@@ -1,5 +1,13 @@
 # SynapseFS Prototype — Implementation & Correctness Audit
 
+> **This document is an archival snapshot, kept for traceability (finding IDs C1–C5,
+> H1–H6, M1–M10, L1–L8 are cited by later docs).** It is not current, including its own
+> "Status update" banner just below, which itself predates the final fix pass. For the
+> current, correct status of every finding, see
+> [`../docs/benchmark_results.md`](benchmark_results.md) §12 ("Summary against the
+> audit's findings"); for the current architecture and results overview, see
+> [`../documentation.md`](../documentation.md).
+
 **Audit date:** 31 August 2026
 **Auditor policy:** Nothing is marked ✅ unless code *and* an executed test prove it. All claims below were verified by running code in this repository; every experiment is reproducible from the commands given in §3.
 **Scope:** Audit only. No production code was modified. Module 4 was **not** implemented.

@@ -107,10 +107,10 @@ Three further points in its favour:
 - **The graded residual-ratio metric is unaffected.** The PS measures the residual for
   *two* checkpoints — a single pair, which is depth-1 under either policy. This choice
   only moves repo size across a multi-commit history.
-- **Branches share one anchor**, so sibling fine-tunes deduplicate naturally. This is
-  also what `module3.md` already describes ("stores the oldest file in full … and
-  compresses all fine-tuned versions as forward diffs"); the code diffed against
-  `get_head_commit()` instead.
+- **Branches share one anchor**, so sibling fine-tunes deduplicate naturally. This
+  matches the original design intent — store the oldest file in full and compress all
+  fine-tuned versions as forward diffs against it — which the code previously missed by
+  diffing against `get_head_commit()` instead.
 - **It removes code.** The alternative — a recursive lazy chain — needs a tensor-source
   protocol, per-level readers and a shared cache budget across levels (~130 lines).
   Anchoring achieves the same compliance in ~40, and every real defect found in the
@@ -171,13 +171,15 @@ byte-exactly, and `checkout == mount == original`.
 
 ## 7. Not fixed here (deliberate scope)
 
-- **Peak RSS during sustained reads.** Mounting is now ~free, but a *full* read of a
-  470 MB checkpoint still peaks at 2316 MB (493%). This is pre-existing copy
-  amplification, not a regression: `LazySafetensorsReader.get_tensor` does
-  `bytearray(self.mm[a:b])` then `.clone()` — three copies per tensor — the codec widens
-  fp16 deltas to int32, and the LRU tensor cache holds 256 MB per file. The fix is a
-  single-copy, `pread`-based region reader (plain `pread` measured 52% of file size in
-  peak RSS versus 141% for mmap). Tracked as M2 in the audit.
+- **Peak RSS during sustained reads.** Mounting is now ~free, but at the time this was
+  measured, a *full* read of a 470 MB checkpoint still peaked at 2316 MB (493%), from
+  `LazySafetensorsReader.get_tensor` doing `bytearray(self.mm[a:b])` then `.clone()` —
+  three copies per tensor. **Update:** that specific defect is fixed (M2, see
+  `docs/benchmark_results.md` §5) — `get_tensor` now fills one `bytearray` from the mmap
+  range and wraps it with `torch.frombuffer`, one copy instead of three. The 493% figure
+  above predates that fix and has not been re-measured since; the codec still widens
+  fp16 deltas to int32 and the LRU tensor cache still holds up to 256 MB per file, so
+  sustained-read RSS remains elevated, just not by this specific mechanism anymore.
 - **Chunk-level region decode.** A read still reconstructs a whole tensor; for a 262 MB
   embedding that is heavy for a 4 KB page fault. The `fmpp` payload already carries a
   self-describing chunk table (`[4B count][4B×n sizes][chunks]`) and chunks are already
