@@ -1,8 +1,5 @@
-# pyrefly: ignore [missing-import]
 import torch
-# pyrefly: ignore [missing-import]
 from scipy.optimize import linear_sum_assignment
-# pyrefly: ignore [missing-import]
 import numpy as np
 
 def align_greedy(cost_matrix: torch.Tensor, maximize: bool = False) -> torch.Tensor:
