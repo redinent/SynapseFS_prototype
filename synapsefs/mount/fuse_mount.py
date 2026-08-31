@@ -12,9 +12,13 @@ from synapsefs.vcs.vcs import SynapseVCS
 from synapsefs.mount.virtual_reader import VirtualSafetensorsReader
 
 try:
+    # fusepy raises OSError('Unable to find libfuse') at import time when the shared
+    # library is absent, not ImportError. Catching only ImportError made this whole
+    # module unimportable on such a host -- including for the pure-Python
+    # VirtualSafetensorsReader paths that need no libfuse at all.
     from fuse import FUSE, FuseOSError, Operations, LoggingMixIn
     _FUSE_AVAILABLE = True
-except ImportError:
+except (ImportError, OSError):
     _FUSE_AVAILABLE = False
     class Operations: pass
     class LoggingMixIn: pass
@@ -26,7 +30,11 @@ class SynapseFuseOperations(Operations):
     Read-only POSIX-compliant virtual filesystem exposing SynapseFS checkpoints
     as on-the-fly reconstructed .safetensors files without pre-materialization.
     """
+    BLOCK_SIZE = 4096
+
     def __init__(self, vcs: SynapseVCS, commit_or_branch: str):
+        self.uid = os.getuid()
+        self.gid = os.getgid()
         self.vcs = vcs
         self.commit_hash = vcs.get_branch(commit_or_branch) or commit_or_branch
         self.commit = vcs.store.load_commit(self.commit_hash)
@@ -120,23 +128,38 @@ class SynapseFuseOperations(Operations):
                 if entry.base_commit:
                     base_path = self._resolve_base_path(entry.base_commit, filename)
 
+                container_method = diff_meta.get("compression_method", "fmpp")
+                tensor_methods = {
+                    t["name"]: t["method"]
+                    for t in diff_meta["tensor_entries"] if "method" in t
+                }
+
                 reader = VirtualSafetensorsReader(
                     target_schema_raw=target_schema_raw,
                     base_file_path=base_path,
                     diff_payload_map=diff_payload_map,
                     permutations=permutations,
-                    method=diff_meta.get("compression_method", "fmpp")
+                    method=container_method,
+                    tensor_methods=tensor_methods,
+                    permutation_groups=diff_meta.get("permutation_groups")
                 )
                 self.readers[filename] = reader
                 self.files_meta[filename] = reader.total_size
 
 
     def getattr(self, path: str, fh=None):
+        # Everything in the mount belongs to whoever started the daemon. Omitting
+        # st_uid/st_gid made every file report root:root, which is wrong under
+        # allow_other and confuses tools that check ownership before reading.
         if path == "/":
             return {
                 'st_mode': (stat.S_IFDIR | 0o555),
                 'st_nlink': 2,
                 'st_size': 4096,
+                'st_uid': self.uid,
+                'st_gid': self.gid,
+                'st_blksize': self.BLOCK_SIZE,
+                'st_blocks': 8,
                 'st_ctime': self.commit.timestamp,
                 'st_mtime': self.commit.timestamp,
                 'st_atime': self.commit.timestamp
@@ -149,11 +172,64 @@ class SynapseFuseOperations(Operations):
                 'st_mode': (stat.S_IFREG | 0o444),
                 'st_nlink': 1,
                 'st_size': size,
+                'st_uid': self.uid,
+                'st_gid': self.gid,
+                'st_blksize': self.BLOCK_SIZE,
+                # POSIX st_blocks counts 512-byte units, independent of st_blksize.
+                'st_blocks': (size + 511) // 512,
                 'st_ctime': self.commit.timestamp,
                 'st_mtime': self.commit.timestamp,
                 'st_atime': self.commit.timestamp
             }
         raise FuseOSError(errno.ENOENT)
+
+    def statfs(self, path: str):
+        """
+        Report the virtual filesystem's geometry.
+
+        `df`, and some loaders that sanity-check free space before reading, fail
+        outright without this. The filesystem is read-only and fully reconstructed on
+        demand, so it reports its total size as the sum of the exposed files and zero
+        free space -- there is nowhere to write.
+        """
+        total_bytes = sum(self.files_meta.values())
+        total_blocks = (total_bytes + self.BLOCK_SIZE - 1) // self.BLOCK_SIZE
+        return {
+            'f_bsize': self.BLOCK_SIZE,
+            'f_frsize': self.BLOCK_SIZE,
+            'f_blocks': total_blocks,
+            'f_bfree': 0,
+            'f_bavail': 0,
+            'f_files': len(self.files_meta),
+            'f_ffree': 0,
+            'f_favail': 0,
+            'f_namemax': 255,
+            'f_flag': os.ST_RDONLY,
+        }
+
+    def opendir(self, path: str):
+        if path != "/":
+            raise FuseOSError(errno.ENOENT)
+        return 0
+
+    def releasedir(self, path: str, fh):
+        return 0
+
+    def flush(self, path: str, fh):
+        # Read-only filesystem: nothing is buffered, so there is nothing to flush.
+        # Its absence made close() report ENOSYS on some kernels.
+        return 0
+
+    def fsync(self, path: str, datasync, fh):
+        return 0
+
+    def access(self, path: str, amode):
+        name = path.lstrip("/")
+        if path != "/" and name not in self.files_meta:
+            raise FuseOSError(errno.ENOENT)
+        if amode & os.W_OK:
+            raise FuseOSError(errno.EACCES)
+        return 0
 
     def readdir(self, path: str, fh):
         if path != "/":
@@ -180,11 +256,104 @@ class SynapseFuseOperations(Operations):
     def release(self, path: str, fh):
         return 0
 
-def mount_synapsefs(repo_dir: str, commit_or_branch: str, mount_point: str, foreground: bool = False):
+    # The mount is a read-only view of an immutable commit. Rejecting mutations with
+    # EROFS gives callers the standard errno instead of fusepy's generic ENOSYS.
+    def _readonly(self, *args, **kwargs):
+        raise FuseOSError(errno.EROFS)
+
+    write = _readonly
+    truncate = _readonly
+    create = _readonly
+    unlink = _readonly
+    mkdir = _readonly
+    rmdir = _readonly
+    rename = _readonly
+    symlink = _readonly
+    link = _readonly
+    chmod = _readonly
+    chown = _readonly
+    utimens = _readonly
+    setxattr = _readonly
+    removexattr = _readonly
+
+def mount_synapsefs(repo_dir: str, commit_or_branch: str, mount_point: str,
+                    foreground: bool = False, allow_other: bool = False):
     """Mount a SynapseFS checkpoint as a virtual filesystem."""
     if not _FUSE_AVAILABLE:
-        raise RuntimeError("fusepy is not installed. Please install fusepy.")
+        raise RuntimeError(
+            "FUSE is unavailable: install fusepy (`pip install fusepy`) and libfuse "
+            "(`apt-get install fuse3 libfuse2`).")
     vcs = SynapseVCS(repo_dir)
     ops = SynapseFuseOperations(vcs, commit_or_branch)
     os.makedirs(mount_point, exist_ok=True)
-    FUSE(ops, mount_point, nothreads=False, foreground=foreground, ro=True, allow_other=False)
+    FUSE(ops, mount_point, nothreads=False, foreground=foreground, ro=True,
+         allow_other=allow_other)
+
+
+def is_mounted(mount_point: str) -> bool:
+    """True when `mount_point` is a mount point of any filesystem."""
+    mount_point = os.path.abspath(mount_point)
+    try:
+        with open("/proc/self/mounts", "r") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 2 and _unescape_mount_field(parts[1]) == mount_point:
+                    return True
+    except OSError:
+        pass
+    return os.path.ismount(mount_point)
+
+
+def _unescape_mount_field(field: str) -> str:
+    """/proc/self/mounts octal-escapes spaces and friends."""
+    out = []
+    i = 0
+    while i < len(field):
+        if field[i] == "\\" and i + 3 < len(field) and field[i + 1:i + 4].isdigit():
+            out.append(chr(int(field[i + 1:i + 4], 8)))
+            i += 4
+        else:
+            out.append(field[i])
+            i += 1
+    return "".join(out)
+
+
+def unmount_synapsefs(mount_point: str, timeout: float = 10.0) -> bool:
+    """
+    Unmount a SynapseFS mount point.
+
+    Tries `fusermount3 -u`, then `fusermount -u`, then `umount` -- which of these
+    exists depends on whether the host ships libfuse3, libfuse2, or neither -- and
+    reports whether the mount point is actually free afterwards.
+    """
+    import shutil
+    import subprocess
+
+    mount_point = os.path.abspath(mount_point)
+    if not is_mounted(mount_point):
+        return True
+
+    attempts = [
+        [tool, "-u", mount_point]
+        for tool in ("fusermount3", "fusermount")
+        if shutil.which(tool)
+    ]
+    attempts.append(["umount", mount_point])
+
+    last_error = None
+    for cmd in attempts:
+        if not shutil.which(cmd[0]):
+            continue
+        try:
+            proc = subprocess.run(cmd, capture_output=True, timeout=timeout)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            last_error = str(e)
+            continue
+        if proc.returncode == 0:
+            return not is_mounted(mount_point)
+        last_error = proc.stderr.decode(errors="replace").strip()
+
+    raise RuntimeError(
+        f"Failed to unmount {mount_point}"
+        + (f": {last_error}" if last_error else
+           " (no fusermount3/fusermount/umount available)"))

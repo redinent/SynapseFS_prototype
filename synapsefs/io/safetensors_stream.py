@@ -2,7 +2,7 @@ import struct
 import json
 import mmap
 import hashlib
-from typing import Dict, Tuple, List, Optional
+from typing import Dict, Tuple, List
 import torch
 
 class LazySafetensorsReader:
@@ -23,7 +23,16 @@ class LazySafetensorsReader:
         "BOOL": torch.bool
     }
 
-    def __init__(self, file_path: str):
+    def __init__(self, file_path: str, drop_pages_after_read: bool = False):
+        """
+        `drop_pages_after_read` releases each tensor's mmap pages as soon as they have
+        been copied out. A full streaming sweep otherwise leaves the whole file
+        resident -- the pages are clean and file-backed, so the kernel can reclaim
+        them, but they still count against a peak-RSS measurement. Enable it for
+        one-pass streaming over a checkpoint far larger than RAM; leave it off when
+        the same tensors are read repeatedly, since dropped pages must be re-faulted.
+        """
+        self.drop_pages_after_read = drop_pages_after_read
         self.file_path = file_path
         self.f = open(file_path, "rb")
         self.header_len = struct.unpack("<Q", self.f.read(8))[0]
@@ -45,10 +54,32 @@ class LazySafetensorsReader:
         abs_start = self.data_start + start_off
         abs_end = self.data_start + end_off
         
-        # Read slice from mmap and copy into a fresh PyTorch tensor
-        buf = bytearray(self.mm[abs_start:abs_end])
-        t = torch.frombuffer(buf, dtype=dtype).clone()
-        return t.view(shape)
+        # One copy, not three. The previous `bytearray(self.mm[a:b])` materialised a
+        # bytes slice, copied it into a bytearray, and then `.clone()`d the tensor on
+        # top -- three transient copies of every tensor, which is most of why peak RSS
+        # measured ~3.5x the checkpoint size. `torch.frombuffer` over a single
+        # writable bytearray built straight from the mmap range keeps exactly one.
+        buf = bytearray(abs_end - abs_start)
+        with memoryview(buf) as dst, memoryview(self.mm)[abs_start:abs_end] as src:
+            dst[:] = src
+        if self.drop_pages_after_read:
+            self._drop_range(abs_start, abs_end)
+        return torch.frombuffer(buf, dtype=dtype).view(shape)
+
+    def _drop_range(self, start: int, end: int):
+        """Release the mmap pages fully covered by [start, end). Best-effort."""
+        try:
+            page = mmap.PAGESIZE
+        except AttributeError:  # pragma: no cover
+            return
+        aligned_start = ((start + page - 1) // page) * page
+        aligned_end = (end // page) * page
+        if aligned_end <= aligned_start:
+            return
+        try:
+            self.mm.madvise(mmap.MADV_DONTNEED, aligned_start, aligned_end - aligned_start)
+        except (AttributeError, OSError, ValueError):
+            pass
 
     def get_shapes(self) -> Dict[str, Tuple[int, ...]]:
         return {k: tuple(v["shape"]) for k, v in self.header.items() if k != "__metadata__"}

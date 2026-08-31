@@ -692,11 +692,18 @@ def test_verification_speed(results: TestResults, fixtures: Dict):
 # MAIN
 # ============================================================================
 
-def generate_default_fixtures(output_dir: str, size: str = "small"):
-    """Generate fixture set if not already present."""
+def generate_default_fixtures(output_dir: str, size: str = "small", force: bool = False):
+    """
+    Generate the fixture set, reusing an existing one unless `force`.
+
+    `--generate` documents itself as "Force regenerate fixtures" but only decided
+    *whether to call this function*; the function then saw an existing directory and
+    returned the cached paths anyway. A fixture-generator fix therefore appeared to
+    have no effect until the directory was deleted by hand.
+    """
     from tests.generate_fixtures import generate_fixture_set
     fixture_dir = os.path.join(output_dir, f"mlp_{size}")
-    if not os.path.exists(fixture_dir):
+    if force or not os.path.exists(fixture_dir):
         print(f"\n{C.CYAN}Generating test fixtures ({size})...{C.RESET}")
         return generate_fixture_set(fixture_dir, "mlp", size)
     else:
@@ -759,7 +766,7 @@ def main():
 
     fixture_dir = os.path.join(args.fixtures_dir, f"mlp_{args.size}")
     if args.generate or not os.path.exists(fixture_dir):
-        fixtures = generate_default_fixtures(args.fixtures_dir, args.size)
+        fixtures = generate_default_fixtures(args.fixtures_dir, args.size, force=args.generate)
     else:
         fixtures = {
             "base": os.path.join(fixture_dir, f"mlp_{args.size}_base.safetensors"),

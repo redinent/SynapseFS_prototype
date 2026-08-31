@@ -2,6 +2,7 @@ import torch
 import numpy as np
 import lzma
 import os
+import zlib
 from torch.utils.cpp_extension import load
 
 _range_coder = None
@@ -56,8 +57,63 @@ try:
     import zstandard as zstd
     HAS_ZSTD = True
 except ImportError:
-    import zlib
+    zstd = None
     HAS_ZSTD = False
+
+# Codec used for tensors whose dtype has no FM-Delta mapping (int64
+# `num_batches_tracked`, bool masks, quantised int8 blocks...). The target tensor's
+# raw bytes are stored verbatim under lzma instead of as a residual, so a real
+# BatchNorm state dict no longer aborts the diff and degrades the whole file to a
+# full blob. Reconstruction ignores the base entirely, which makes it exact by
+# construction for any dtype.
+RAW_PASSTHROUGH_METHOD = "raw_lzma"
+
+# Dtypes that have a monotonic float -> int bijection and can therefore be delta-coded.
+DELTA_CODEABLE_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+
+
+def is_delta_codeable(dtype: torch.dtype) -> bool:
+    """True when `dtype` can be FM-Delta mapped; False means use RAW_PASSTHROUGH_METHOD."""
+    return dtype in DELTA_CODEABLE_DTYPES
+
+
+def _tensor_raw_bytes(t: torch.Tensor) -> bytes:
+    """Raw little-endian buffer of a tensor, including dtypes numpy cannot view."""
+    t = t.contiguous().cpu()
+    if t.dtype == torch.bfloat16:
+        return t.view(torch.int16).numpy().tobytes()
+    return t.numpy().tobytes()
+
+
+# Every codec this module knows how to encode *and* decode. Anything outside this
+# set is rejected up front: silently falling through to the generic branch turned a
+# typo'd method name into a confusing error from deep inside the codec.
+SUPPORTED_METHODS = (
+    "fmpp",
+    "range_cpp",
+    "zigzag_bg_range",
+    "fm_diff_bg_range",
+    "bg_range",
+    "bytegroup_range",
+    "lzma",
+    "zstd",
+    "zlib",
+    RAW_PASSTHROUGH_METHOD,
+)
+
+
+def _check_method(method: str):
+    if method not in SUPPORTED_METHODS:
+        raise ValueError(
+            f"Unknown compression method '{method}'. "
+            f"Supported methods: {', '.join(SUPPORTED_METHODS)}."
+        )
+    if method == "zstd" and not HAS_ZSTD:
+        raise ValueError(
+            "Compression method 'zstd' requires the 'zstandard' package, which is not "
+            "installed. Install it or use one of: "
+            f"{', '.join(m for m in SUPPORTED_METHODS if m != 'zstd')}."
+        )
 
 def float_to_unsigned_int(t: torch.Tensor) -> torch.Tensor:
     """
@@ -128,17 +184,41 @@ def byte_group_decode(grouped_bytes: bytes, original_shape: torch.Size, device: 
     t_int_delta = bytes_tensor.view(int_type)
     return t_int_delta.view(original_shape)
 
+def _as_bytes(buf) -> bytes:
+    """Normalise any buffer-like payload (memoryview over an mmap, bytearray) to bytes."""
+    if isinstance(buf, bytes):
+        return buf
+    return bytes(buf)
+
+
+def _tensor_from_raw_bytes(raw: bytes, shape, dtype: torch.dtype) -> torch.Tensor:
+    """Inverse of `_tensor_raw_bytes`: rebuild a tensor from its raw little-endian buffer."""
+    view_dtype = torch.int16 if dtype == torch.bfloat16 else dtype
+    t = torch.frombuffer(bytearray(raw), dtype=view_dtype)
+    if dtype == torch.bfloat16:
+        t = t.view(torch.bfloat16)
+    return t.reshape(tuple(shape))
+
+
 def compress_residual(tuned_tensor: torch.Tensor, base_tensor: torch.Tensor, method: str = "fmpp") -> bytes:
     """
     Compresses the residual between tuned_tensor and base_tensor.
     Defaults to chunk-parallel FM++ prefix-extended range coder.
     Natively supports float16, bfloat16, and float32.
     """
+    _check_method(method)
     orig_dtype = tuned_tensor.dtype
-    if orig_dtype not in (torch.float16, torch.bfloat16, torch.float32):
-        raise TypeError(f"Unsupported dtype for compression: {orig_dtype}")
     if base_tensor.dtype != orig_dtype:
         raise TypeError(f"Dtype mismatch: {tuned_tensor.dtype} vs {base_tensor.dtype}")
+
+    if method == RAW_PASSTHROUGH_METHOD:
+        return lzma.compress(_tensor_raw_bytes(tuned_tensor), preset=6)
+
+    if not is_delta_codeable(orig_dtype):
+        raise TypeError(
+            f"Unsupported dtype for delta compression: {orig_dtype}. "
+            f"Use method='{RAW_PASSTHROUGH_METHOD}' to store this tensor verbatim."
+        )
     
     # 1. FM-Delta mapping in native precision (int16 for fp16/bf16, int32 for fp32)
     u_tuned = float_to_unsigned_int(tuned_tensor)
@@ -186,9 +266,14 @@ def decompress_residual(compressed_bytes: bytes, base_tensor: torch.Tensor, targ
     Reconstructs the fine-tuned tensor exactly in its native precision.
     Defaults to chunk-parallel FM++ prefix-extended range coder.
     """
+    _check_method(method)
     if target_dtype is None:
         target_dtype = base_tensor.dtype
-        
+
+    if method == RAW_PASSTHROUGH_METHOD:
+        raw = lzma.decompress(_as_bytes(compressed_bytes))
+        return _tensor_from_raw_bytes(raw, base_tensor.shape, target_dtype)
+
     if method == "fmpp":
         rc = get_range_coder()
         int_delta = rc.decode_fmpp_cxx(compressed_bytes, list(base_tensor.shape))

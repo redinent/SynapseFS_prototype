@@ -19,3 +19,9 @@ synapse = "synapsefs.vcs.synapseclient:main"
 
 [tool.setuptools]
 packages = ["synapsefs"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "slow: drives the standalone runner in tests/test_suite.py as a subprocess",
+]

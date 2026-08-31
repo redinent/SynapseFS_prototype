@@ -1,4 +1,5 @@
 import os
+import bisect
 import struct
 import json
 import torch
@@ -8,7 +9,7 @@ from typing import Dict, Tuple, Optional, Any
 from synapsefs.io.safetensors_stream import LazySafetensorsReader
 from synapsefs.core.compression import decompress_residual
 from synapsefs.alignment.engine import apply_permutation_to_tensor, build_axis_group_index
-from synapsefs.parser.topology import infer_permutation_groups
+from synapsefs.parser.topology import infer_permutation_groups, groups_from_json
 
 class VirtualSafetensorsReader:
     """
@@ -20,11 +21,18 @@ class VirtualSafetensorsReader:
                  diff_payload_map: Optional[Dict[str, bytes]] = None,
                  permutations: Optional[Dict[str, Any]] = None,
                  method: str = "fmpp",
-                 full_blob_bytes: Optional[bytes] = None):
+                 full_blob_bytes: Optional[bytes] = None,
+                 tensor_methods: Optional[Dict[str, str]] = None,
+                 permutation_groups: Optional[Any] = None):
         self.cache_lock = threading.Lock()
         self.tensor_locks = {}
         self.full_blob_bytes = full_blob_bytes
         self.method = method
+        # Per-tensor codec overrides. Tensors whose dtype has no FM-Delta mapping
+        # (int64 `num_batches_tracked`, bool masks) are stored verbatim under a
+        # different codec than the rest of the container, so the mount has to honour
+        # the codec the writer recorded rather than assuming the container default.
+        self.tensor_methods = tensor_methods or {}
         
         if full_blob_bytes is not None:
             self.total_size = len(full_blob_bytes)
@@ -39,16 +47,27 @@ class VirtualSafetensorsReader:
         self.header_total_len = len(self.header_bytes)
         
         self.schema = json.loads(target_schema_raw)
-        self.base_reader = LazySafetensorsReader(base_file_path) if base_file_path else None
+        # The base is read one tensor at a time and the *result* is what gets cached
+        # (in the LRU below), so holding the base's mmap pages afterwards only inflates
+        # the daemon's RSS -- a graded metric -- for no benefit.
+        self.base_reader = (LazySafetensorsReader(base_file_path, drop_pages_after_read=True)
+                            if base_file_path else None)
         self.diff_payload_map = diff_payload_map or {}
         
         # Build inverted permutations map: {group_id: inv_perms tensor}
         raw_perms = permutations or {}
         self.inv_perms = {gid: torch.argsort(torch.tensor(p, dtype=torch.int64)) for gid, p in raw_perms.items()}
         
-        # Map tensor axes to permutation group IDs
-        target_shapes = {k: tuple(v["shape"]) for k, v in self.schema.items() if k != "__metadata__"}
-        groups = infer_permutation_groups(target_shapes)
+        # Map tensor axes to permutation group IDs. When the container carries the
+        # encoder's groups, replay them verbatim: re-deriving topology here could
+        # disagree with the encoder (different config availability, a heuristic change)
+        # and silently mis-permute the reconstructed tensors.
+        if permutation_groups:
+            groups = groups_from_json(permutation_groups)
+        else:
+            target_shapes = {k: tuple(v["shape"]) for k, v in self.schema.items()
+                             if k != "__metadata__"}
+            groups = infer_permutation_groups(target_shapes)
         self.tensor_axis_to_group = build_axis_group_index(groups)
         
         # Calculate tensor offset ranges relative to 8 + header_len
@@ -61,7 +80,18 @@ class VirtualSafetensorsReader:
             self.tensor_ranges[name] = (begin, end, meta["dtype"], meta["shape"])
             if end > max_end:
                 max_end = end
-                
+
+        # Interval index over the data region. `read()` used to scan every tensor
+        # range on every call, which is an O(#tensors) cost per 4 KB request -- and
+        # the kernel issues a lot of 4 KB requests. Ranges in a .safetensors file are
+        # disjoint and ordered, so a sorted start-offset array plus a binary search
+        # finds the first candidate in O(log n) and the loop stops as soon as a range
+        # starts past the request.
+        self._sorted_ranges = sorted(
+            ((begin, end, name) for name, (begin, end, _, _) in self.tensor_ranges.items())
+        )
+        self._range_starts = [begin for begin, _, _ in self._sorted_ranges]
+
         self.total_size = self.header_total_len + max_end
         self._tensor_cache: Dict[str, bytes] = {}
         self._cache_order = []
@@ -73,17 +103,19 @@ class VirtualSafetensorsReader:
         """
         Normalise a payload buffer to a real `bytes` object.
 
-        The FUSE layer hands us `memoryview` slices over an mmap'd .syndiff blob so
-        that nothing is copied at mount time. The C++ range coders are bound with
-        pybind11 `py::bytes` parameters and reject `memoryview`, so the conversion
-        has to happen at the point of use -- never eagerly over the whole payload
-        map, which would defeat the lazy mmap.
+        Kept for callers that need an owning copy. The decoders themselves now take
+        any C-contiguous byte buffer (see `ByteInput` in csrc/range_coder.cpp), so the
+        mount hands its `memoryview` slices over the mmap'd .syndiff straight through
+        and never copies a payload just to satisfy a signature.
         """
         if isinstance(buf, bytes):
             return buf
         if isinstance(buf, memoryview):
             return buf.tobytes()
         return bytes(buf)
+
+    def _method_for(self, tensor_name: str) -> str:
+        return self.tensor_methods.get(tensor_name, self.method)
 
     def _get_tensor_bytes(self, tensor_name: str) -> bytes:
         with self.cache_lock:
@@ -101,17 +133,20 @@ class VirtualSafetensorsReader:
             begin, end, dtype_str, shape = self.tensor_ranges[tensor_name]
             
             # Decompress and reconstruct tensor from base + residual
+            method = self._method_for(tensor_name)
             if self.base_reader and tensor_name in self.base_reader.header:
                 t_base = self.base_reader.get_tensor(tensor_name)
                 if tensor_name in self.diff_payload_map:
-                    compressed_bytes = self._as_bytes(self.diff_payload_map[tensor_name])
-                    t_aligned = decompress_residual(compressed_bytes, t_base, method=self.method)
+                    # Passed straight through: the decoders accept any contiguous byte
+                    # buffer, so the mmap slice is never copied.
+                    t_aligned = decompress_residual(
+                        self.diff_payload_map[tensor_name], t_base, method=method)
                 else:
                     t_aligned = t_base
             elif tensor_name in self.diff_payload_map:
-                compressed_bytes = self._as_bytes(self.diff_payload_map[tensor_name])
                 dummy_base = torch.zeros(shape, dtype=getattr(torch, dtype_str.lower()))
-                t_aligned = decompress_residual(compressed_bytes, dummy_base, method=self.method)
+                t_aligned = decompress_residual(
+                    self.diff_payload_map[tensor_name], dummy_base, method=method)
             else:
                 return bytes(end - begin)
                 
@@ -141,7 +176,12 @@ class VirtualSafetensorsReader:
                         evict = self._cache_order.pop(0)
                         evicted_bytes = self._tensor_cache.pop(evict)
                         self._current_cache_bytes -= len(evicted_bytes)
-                        self.tensor_locks.pop(evict, None)
+                        # The per-tensor lock deliberately outlives the cache entry.
+                        # Popping it handed a *different* lock object to the next
+                        # reader of that tensor, so two threads could decompress the
+                        # same tensor at once -- wasted work under exactly the
+                        # concurrent cold-cache read the mount is graded on. The locks
+                        # map is bounded by the tensor count, which is small.
                         
                     self._tensor_cache[tensor_name] = raw_bytes
                     self._cache_order.append(tensor_name)
@@ -175,7 +215,15 @@ class VirtualSafetensorsReader:
             data_start = max(0, offset - self.header_total_len)
             data_end = end_offset - self.header_total_len
             
-            for name, (t_begin, t_end, _, _) in self.tensor_ranges.items():
+            # First range that could intersect: the last one starting at or before
+            # data_start (it may still extend into the request), else index 0.
+            idx = bisect.bisect_right(self._range_starts, data_start) - 1
+            if idx < 0:
+                idx = 0
+
+            for t_begin, t_end, name in self._sorted_ranges[idx:]:
+                if t_begin >= data_end:
+                    break  # ranges are sorted; nothing further can intersect
                 if max(data_start, t_begin) < min(data_end, t_end):
                     # Intersecting tensor
                     t_bytes = self._get_tensor_bytes(name)

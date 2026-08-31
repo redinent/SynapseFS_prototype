@@ -8,6 +8,27 @@ class UnalignableCheckpointsError(Exception):
     """Raised when two checkpoints cannot be meaningfully aligned."""
     pass
 
+
+class DeltaNotWorthwhileError(UnalignableCheckpointsError):
+    """
+    Raised when alignment nominally succeeded but the resulting delta is no smaller
+    than the checkpoint it was supposed to compress.
+
+    This is the *measured* counterpart to the correlation gate. Correlation saturates:
+    a CNN whose flatten boundary went unlinked measured 0.93-0.95 -- comfortably above
+    the 0.40 confidence threshold -- while its "delta" was 105% of the raw file. No
+    threshold on a similarity proxy catches that reliably, so the authoritative check
+    is the size of the payload that was actually produced.
+
+    Subclasses UnalignableCheckpointsError so callers that already fall back on
+    unalignable checkpoints (notably `SynapseVCS.commit`, which re-anchors) handle it
+    with no change.
+    """
+
+    def __init__(self, message: str, payload_ratio: float = 0.0):
+        super().__init__(message)
+        self.payload_ratio = payload_ratio
+
 def expand_block_permutation(perm: torch.Tensor, block_size: int) -> torch.Tensor:
     """
     Lifts a permutation over group elements to a permutation over flattened slots.
@@ -222,6 +243,10 @@ def align_models_pcd(
         "initial_l2_dist": init_dist_sq**0.5,
         "final_l2_dist": final_dist_sq**0.5,
         "l2_reduction_pct": max(0.0, (1.0 - (final_dist_sq / (init_dist_sq + 1e-12))**0.5) * 100.0),
+        # How far the aligned target still sits from the base, relative to the base's
+        # own magnitude. Unlike `correlation` this does not saturate near 1.0 for
+        # partially-aligned models, so it is the useful number to budget in tests.
+        "l2_residual_ratio": final_dist_sq**0.5 / (norm_a + 1e-12),
         "correlation": avg_corr,
         "is_alignable": is_alignable,
         "iterations": actual_iters,
@@ -241,6 +266,13 @@ def align_models_pcd_streaming(
 ) -> Tuple[Dict[str, torch.Tensor], Dict[str, float]]:
     """
     Out-of-core Permutation Coordinate Descent (PCD / SOBLAP).
+
+    `confidence_threshold` is a cheap *pre-filter* on post-alignment correlation: it
+    catches checkpoints that are wholly unrelated. It is not a quality gate -- a
+    partially-aligned model can score 0.95 and still produce a useless delta -- so the
+    authoritative check lives in `create_diff_artifact`, which measures the payload it
+    actually produced (see `DeltaNotWorthwhileError`).
+
     Streams layer pairs sequentially from disk via LazySafetensorsReader into VRAM/RAM.
     Leverages GPU CUDA Tensor Cores if available for matrix multiplication.
     Fits strictly within memory limits (<500MB peak RAM/VRAM).
@@ -253,7 +285,13 @@ def align_models_pcd_streaming(
     # Map each (tensor_name, axis) to its owner group_id and block size for fast lookup
     tensor_axis_to_group = build_axis_group_index(groups)
 
-    with LazySafetensorsReader(file_a) as reader_a, LazySafetensorsReader(file_b) as reader_b:
+    # Each PCD sweep touches every tensor of both checkpoints. Without releasing the
+    # pages behind each tensor as it is copied out, RSS tracks *file* size rather than
+    # working-set size -- the audit measured 3.52x the checkpoint. The re-faults the
+    # next sweep pays are minor faults served from the page cache, so this costs no
+    # measurable wall time.
+    with LazySafetensorsReader(file_a, drop_pages_after_read=True) as reader_a, \
+         LazySafetensorsReader(file_b, drop_pages_after_read=True) as reader_b:
         converged = False
         actual_iters = 0
         
@@ -336,7 +374,7 @@ def align_models_pcd_streaming(
             norm_b_sq += torch.sum(tb_aligned**2).item()
             
             del ta, tb_orig, tb_aligned
-            
+
         norm_a = norm_a_sq**0.5
         norm_b = norm_b_sq**0.5
         avg_corr = tot_inner / (norm_a * norm_b + 1e-12)
@@ -352,6 +390,8 @@ def align_models_pcd_streaming(
             "initial_l2_dist": init_dist_sq**0.5,
             "final_l2_dist": final_dist_sq**0.5,
             "l2_reduction_pct": max(0.0, (1.0 - (final_dist_sq / (init_dist_sq + 1e-12))**0.5) * 100.0),
+            # See the note in align_models_pcd: correlation saturates, this does not.
+            "l2_residual_ratio": final_dist_sq**0.5 / (norm_a + 1e-12),
             "correlation": avg_corr,
             "is_alignable": is_alignable,
             "iterations": actual_iters,

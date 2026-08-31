@@ -3,7 +3,21 @@
 **Audit Date:** August 28, 2026  
 **Auditor Policy:** Zero sugarcoating. Every claim below has been executed and verified end-to-end against real/synthetic inputs with automated assertions (`pytest tests/`).
 
+> **Correction (31 August 2026).** The header below claims every entry was "verified
+> end-to-end ... (`pytest tests/`)". At the time this was written `pytest tests/` did not
+> run to completion: `tests/test_suite.py` produced 18 collection errors and
+> `tests/test_consistency.py` failed. Both are fixed; `pytest tests/` is now **141 passed,
+> 0 failed, 0 errors** with no flags, and `python3 tests/test_suite.py --generate` is
+> **18/18**. Treat the claims below as accurate only as of that run, not as of 28 August.
+>
+> Two figures below were also produced against a fixture generator that emitted
+> **non-function-preserving** permutations (`tests/generate_fixtures.py` ordered layers
+> alphabetically, so the head was permuted with nothing consuming it). That is fixed; the
+> corrected recovery figures are in
+> [docs/benchmark_results.md](../docs/benchmark_results.md).
+
 ---
+
 
 ## Verified Checklist: PS Requirements 1.a – 1.i
 

@@ -86,13 +86,18 @@ def measure(mode, method="fmpp"):
 
         ctx = legacy_topology() if mode == "legacy" else contextlib.nullcontext()
         with ctx:
+            # strict_alignable=False so the legacy row can be *measured* rather than
+            # rejected: the artifact-size gate (audit H2) now refuses to emit the
+            # 108.9%-of-target artifact the legacy topology produces.
             art = artifact_mod.create_diff_artifact(
-                base_path, target_path, diff_path, method=method
+                base_path, target_path, diff_path, method=method,
+                config_path=False, strict_alignable=False
             )
             artifact_mod.apply_diff_artifact(base_path, diff_path, out_path)
 
         raw = os.path.getsize(target_path)
         row["payload_ratio_pct"] = art["compression_ratio_pct"]
+        row["artifact_ratio"] = art["artifact_ratio"]
         row["syndiff_bytes"] = os.path.getsize(diff_path)
         row["target_bytes"] = raw
         row["syndiff_vs_target_pct"] = 100.0 * row["syndiff_bytes"] / raw
@@ -126,6 +131,13 @@ def main():
             ))
 
     print(f"\ntarget checkpoint: {by_method['fmpp'][1]['target_bytes']} B")
+    print("gate (audit H2): create_diff_artifact rejects an artifact above 100% of the "
+          "target;\n  rows above are measured with strict_alignable=False. Verdicts:")
+    for method, rows in by_method.items():
+        for r in rows:
+            verdict = "REJECTED" if r["artifact_ratio"] > 1.0 else "accepted"
+            print(f"  {r['mode']:6} {method:5} artifact {r['artifact_ratio'] * 100:6.2f}% "
+                  f"of target -> {verdict}")
     for method, (legacy, fixed) in by_method.items():
         print(f"{method:6} syndiff: legacy {legacy['syndiff_bytes']} B -> fixed "
               f"{fixed['syndiff_bytes']} B  "

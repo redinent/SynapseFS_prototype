@@ -25,6 +25,40 @@ static inline int clz_uint32(uint32_t x) {
 
 using namespace std;
 
+// ---------------------------------------------------------
+// Byte-buffer input adapter
+// ---------------------------------------------------------
+// The decoders used to take `py::bytes`, which rejects every other buffer type.
+// The FUSE mount hands out `memoryview` slices over an mmap'd .syndiff so that
+// nothing is copied at mount time, and those raised
+// `TypeError: incompatible function arguments` -- every syndiff read failed with
+// EIO. Accepting `py::buffer` lets bytes, bytearray, memoryview and any other
+// C-contiguous 1-byte buffer through the same path with no copy.
+//
+// The buffer_info is held for the lifetime of the call, which keeps the exporter
+// pinned while we read from it.
+struct ByteInput {
+    py::buffer_info info;
+    const uint8_t* data;
+    size_t size;
+
+    explicit ByteInput(const py::buffer& buf) : info(buf.request()) {
+        if (info.ndim != 1) {
+            throw std::invalid_argument(
+                "expected a 1-dimensional byte buffer, got ndim=" + std::to_string(info.ndim));
+        }
+        if (info.itemsize != 1) {
+            throw std::invalid_argument(
+                "expected a buffer of single bytes, got itemsize=" + std::to_string(info.itemsize));
+        }
+        if (!info.strides.empty() && info.strides[0] != 1) {
+            throw std::invalid_argument("expected a contiguous byte buffer");
+        }
+        data = static_cast<const uint8_t*>(info.ptr);
+        size = static_cast<size_t>(info.size);
+    }
+};
+
 class RangeEncoder {
 public:
     uint64_t low = 0; 
@@ -239,10 +273,10 @@ py::bytes encode_cxx(torch::Tensor t_int_delta) {
     return py::bytes((const char*)final_out.data(), final_out.size());
 }
 
-torch::Tensor decode_cxx(py::bytes compressed_bytes, std::vector<int64_t> shape) {
-    string str = compressed_bytes;
-    const uint8_t* data = (const uint8_t*)str.data();
-    size_t size = str.size();
+torch::Tensor decode_cxx(py::buffer compressed_bytes, std::vector<int64_t> shape) {
+    ByteInput in(compressed_bytes);
+    const uint8_t* data = in.data;
+    size_t size = in.size;
 
     size_t N = 1;
     for (auto s : shape) N *= s;
@@ -365,9 +399,9 @@ static vector<uint8_t> decode_single_plane(const uint8_t* compressed, size_t com
     return out;
 }
 
-py::bytes encode_byte_grouped_cxx(py::bytes grouped_bytes, int num_planes, int plane_size) {
-    string str = grouped_bytes;
-    const uint8_t* in_data = (const uint8_t*)str.data();
+py::bytes encode_byte_grouped_cxx(py::buffer grouped_bytes, int num_planes, int plane_size) {
+    ByteInput in(grouped_bytes);
+    const uint8_t* in_data = in.data;
     vector<uint8_t> final_out;
     
     final_out.push_back((uint8_t)num_planes);
@@ -387,9 +421,9 @@ py::bytes encode_byte_grouped_cxx(py::bytes grouped_bytes, int num_planes, int p
     return py::bytes((const char*)final_out.data(), final_out.size());
 }
 
-py::bytes decode_byte_grouped_cxx(py::bytes compressed_bytes, int plane_size) {
-    string str = compressed_bytes;
-    const uint8_t* in_data = (const uint8_t*)str.data();
+py::bytes decode_byte_grouped_cxx(py::buffer compressed_bytes, int plane_size) {
+    ByteInput in(compressed_bytes);
+    const uint8_t* in_data = in.data;
     
     int num_planes = in_data[0];
     size_t pos = 1;
@@ -609,9 +643,9 @@ py::bytes encode_fmpp_cxx(torch::Tensor t_int_delta) {
     return py::bytes((const char*)final_out.data(), final_out.size());
 }
 
-torch::Tensor decode_fmpp_cxx(py::bytes compressed_bytes, std::vector<int64_t> shape) {
-    string str = compressed_bytes;
-    const uint8_t* in_data = (const uint8_t*)str.data();
+torch::Tensor decode_fmpp_cxx(py::buffer compressed_bytes, std::vector<int64_t> shape) {
+    ByteInput in(compressed_bytes);
+    const uint8_t* in_data = in.data;
 
     size_t N = 1;
     for (auto s : shape) N *= s;

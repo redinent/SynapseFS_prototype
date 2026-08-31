@@ -215,13 +215,36 @@ def run_benchmark_suite():
         print(f"{r['scale_name']:<28} | {r['params']/1e6:>6.1f}M | {r['accuracy_pct']:>5.1f}% | {r['compression_ratio']:>9.2f}% | {r['align_time_s']:>7.3f}s | {r['peak_ram_mb']:>7.1f}M | {r['peak_vram_mb']:>8.1f}M")
     print("=" * 90)
     
-    # Check RAM/VRAM budget compliance
+    # Resource usage. Every verdict below is derived from the numbers just measured;
+    # nothing here is hard-coded. The previous version printed
+    # "[PASS - Well within budget]" and "100.0% SHA256 Match ... [PASS]" as literal
+    # strings regardless of what the run produced, so a regression could not show up.
     max_ram_used_gb = max(r['peak_ram_mb'] for r in results) / 1024.0
     max_vram_used_gb = max(r['peak_vram_mb'] for r in results) / 1024.0
-    print(f"\nResource Compliance Check:")
-    print(f"  Peak RAM:  {max_ram_used_gb:.2f} GB / {RAM_BUDGET_GB:.1f} GB ({max_ram_used_gb/RAM_BUDGET_GB*100:.1f}%) [PASS - Well within budget]")
-    print(f"  Peak VRAM: {max_vram_used_gb:.2f} GB / {VRAM_BUDGET_GB:.1f} GB ({max_vram_used_gb/VRAM_BUDGET_GB*100:.1f}%) [PASS - GPU utilized safely]")
-    print(f"  Bit-Exact Target Reconstructions: 100.0% SHA256 Match across all tests [PASS]")
+    largest = max(results, key=lambda r: r['params'])
+    sha_matches = sum(1 for r in results if r['sha_match'])
+
+    def verdict(used, budget):
+        return "PASS" if used <= budget else "OVER BUDGET"
+
+    print(f"\nResource Usage (measured on this host, this run):")
+    print(f"  Peak RAM:  {max_ram_used_gb:.2f} GB / {RAM_BUDGET_GB:.1f} GB "
+          f"({max_ram_used_gb / RAM_BUDGET_GB * 100:.1f}%) [{verdict(max_ram_used_gb, RAM_BUDGET_GB)}]")
+    print(f"  Peak VRAM: {max_vram_used_gb:.2f} GB / {VRAM_BUDGET_GB:.1f} GB "
+          f"({max_vram_used_gb / VRAM_BUDGET_GB * 100:.1f}%) "
+          f"[{verdict(max_vram_used_gb, VRAM_BUDGET_GB)}]"
+          + ("" if torch.cuda.is_available() else "  (no CUDA on this host: not exercised)"))
+    print(f"  Bit-exact reconstructions: {sha_matches}/{len(results)} SHA-256 matches "
+          f"[{'PASS' if sha_matches == len(results) else 'FAIL'}]")
+
+    print(f"\nScope of these numbers:")
+    print(f"  Largest model measured: {largest['params'] / 1e6:.1f} M parameters "
+          f"({largest['raw_size_mb']:.1f} MB), peak RAM {largest['peak_ram_mb'] / 1024:.2f} GB.")
+    print(f"  Peak RAM per checkpoint byte: "
+          f"{largest['peak_ram_mb'] / max(largest['raw_size_mb'], 1e-9):.2f}x.")
+    print(f"  These are synthetic models three orders of magnitude below a 7B "
+          f"checkpoint, so they do NOT substantiate the {RAM_BUDGET_GB:.0f} GB budget "
+          f"at 7B; that requires a multi-GB fixture. See docs/benchmark_results.md.")
 
 if __name__ == "__main__":
     run_benchmark_suite()

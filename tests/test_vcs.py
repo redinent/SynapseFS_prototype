@@ -86,7 +86,14 @@ def test_vcs_three_way_merge_and_conflict():
         # 3-way merge feature_a into feature_b
         merge_commit = vcs.merge("feature_a", "merge feature_a into feature_b")
         assert merge_commit is not None
-        
+
+        # merge() no longer touches the working directory as a side effect; the
+        # merged tree only reaches disk when the caller asks for it.
+        merged_tree = vcs.store.load_tree(vcs.store.load_commit(merge_commit).tree_hash)
+        assert set(merged_tree.entries) == {"layer_a.bin", "layer_b.bin"}
+
+        vcs.checkout("feature_b")
+
         # Verify both files have their branch changes reconciled
         with open(f_a, "rb") as f: assert f.read() == b"modified A"
         with open(f_b, "rb") as f: assert f.read() == b"modified B"

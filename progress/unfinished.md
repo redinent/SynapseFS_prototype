@@ -3,7 +3,30 @@
 **Audit Date:** August 28, 2026  
 **Auditor Policy:** Zero sugarcoating. No rounding up. All partial, unverified, or stubbed items across SynapseFS (Modules 1 through 4) are itemized below.
 
+> **Correction (31 August 2026).** The status column below is stale and, in places,
+> factually wrong. It was written on 28 August 2026 and never updated. Specifically:
+>
+> * **Module 3 is not "Not Started (0%)".** The FUSE layer exists, mounts through a real
+>   kernel FUSE mount, serves `read()` and `mmap()` byte-exactly for both full-blob and
+>   delta commits, survives 8 concurrent readers, and writes **0 bytes** to disk at mount
+>   time. Measurements: [docs/benchmark_results.md](../docs/benchmark_results.md) §5.
+> * **Module 4 is not "Not Started (0%)".** Content-addressed block diffing, differential
+>   transfer, interrupted-sync resume, receipt-time hash verification and `push` all exist
+>   and are exercised by `tests/test_audit_fixes.py`. Measurements: §7 of the same file.
+> * The **AOT C++ build** row is done: `pip install -e .` compiles the extension ahead of
+>   time (no JIT on first use).
+> * The **3-way merge** row is done, with a documented policy and `--ours`/`--theirs`
+>   resolution: [docs/merge_policy.md](../docs/merge_policy.md).
+> * The **crash-recovery fault-injection** row is done; SIGKILL injection at five commit
+>   phases never corrupted the repository (see docs/prototype_audit.md §5).
+>
+> What remains genuinely open is listed in
+> [docs/benchmark_results.md](../docs/benchmark_results.md) § "Still open". Chiefly: no
+> 7B-scale fixture has been run, and no CUDA device was available on any host used so far,
+> so every GPU claim is unverified.
+
 ---
+
 
 ## 1. Module 1: Alignment & Compression Engine Gaps
 
