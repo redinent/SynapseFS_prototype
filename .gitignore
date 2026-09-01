@@ -51,3 +51,12 @@ bench_work/
 benchmark_results/
 # output of tests/generate_fixtures.py
 tests/fixtures/
+
+.vscode/
+.venv/
+
+# Temporary debug fixtures and files
+tmp_fx/
+scratch_repo/
+*.safetensors
+*.bin

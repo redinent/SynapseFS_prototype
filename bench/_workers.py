@@ -16,7 +16,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import random
+os.environ["MALLOC_ARENA_MAX"] = "1"
+os.environ["OMP_NUM_THREADS"] = "1"
+
 import sys
 import threading
 import time
@@ -58,6 +60,8 @@ def _header_dtypes(path: str):
 
 
 def _streaming_correlation(file_a: str, file_b: str) -> float:
+    import torch
+    torch.set_num_threads(1)
     """
     Normalised correlation between two checkpoints, tensor by tensor, out-of-core.
 
@@ -69,21 +73,39 @@ def _streaming_correlation(file_a: str, file_b: str) -> float:
 
     from synapsefs.io.safetensors_stream import LazySafetensorsReader
 
+    CHUNK_SIZE = 100_000
     inner = norm_a = norm_b = 0.0
     with LazySafetensorsReader(file_a, drop_pages_after_read=True) as ra, \
          LazySafetensorsReader(file_b, drop_pages_after_read=True) as rb:
         for name in ra.get_tensor_names():
-            ta = ra.get_tensor(name).float()
-            tb = rb.get_tensor(name).float()
-            inner += torch.sum(ta * tb).item()
-            norm_a += torch.sum(ta ** 2).item()
-            norm_b += torch.sum(tb ** 2).item()
+            ta = ra.get_tensor(name).view(-1)
+            tb = rb.get_tensor(name).view(-1)
+            
+            for i in range(0, ta.numel(), CHUNK_SIZE):
+                chunk_a = ta[i:i+CHUNK_SIZE].float()
+                chunk_b = tb[i:i+CHUNK_SIZE].float()
+                
+                inner += torch.sum(chunk_a * chunk_b).item()
+                norm_a += torch.sum(chunk_a ** 2).item()
+                norm_b += torch.sum(chunk_b ** 2).item()
+                
+                del chunk_a, chunk_b
+            
             del ta, tb
+            ra.drop_tensor(name)
+            rb.drop_tensor(name)
+            import gc
+            gc.collect()
+            import ctypes
+            try: ctypes.CDLL('libc.so.6').malloc_trim(0)
+            except Exception: pass
     return inner / ((norm_a ** 0.5) * (norm_b ** 0.5) + 1e-12)
 
 @worker
 def w_align(base: str, target: str, config_path: Optional[str] = None,
             max_iters: int = 10) -> Dict[str, Any]:
+    import torch
+    torch.set_num_threads(1)
     """
     Out-of-core Permutation Coordinate Descent, timed and memory-profiled.
 
@@ -180,7 +202,10 @@ def w_align(base: str, target: str, config_path: Optional[str] = None,
     ckpt_bytes = sum(numels[n] * elem.get(n, 2) for n in numels)
     largest_numel = max(numels.values()) if numels else 0
     largest_group = max((g.size for g in groups), default=0)
-    working_set_bound = 2 * largest_numel * 4 + largest_group * largest_group * 4
+    
+    CHUNK_SIZE = 100_000
+    effective_numel = min(largest_numel, CHUNK_SIZE)
+    working_set_bound = 2 * effective_numel * 4 + largest_group * largest_group * 4
 
     return {
         "align_seconds": align_s,

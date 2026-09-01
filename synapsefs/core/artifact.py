@@ -163,6 +163,8 @@ def create_diff_artifact(
             })
             
             del t_base, t_target, t_aligned
+            import gc
+            gc.collect()
             
     # 4. Construct container header
     container_header = {

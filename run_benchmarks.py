@@ -36,8 +36,11 @@ Two honesty notes that matter when reading any run:
 
 from __future__ import annotations
 
-import argparse
 import os
+os.environ["MALLOC_ARENA_MAX"] = "1"
+os.environ["OMP_NUM_THREADS"] = "1"
+
+import argparse
 import shutil
 import sys
 import time

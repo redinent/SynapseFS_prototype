@@ -466,6 +466,7 @@ def run_cli(ctx: Ctx):
     port2 = free_port()
     env = dict(os.environ)
     env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONPATH"] = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
     proc = subprocess.Popen(
         [ctx.python, "-m", "synapsefs.vcs.synapseclient", "serve",
          "--port", str(port2)],
