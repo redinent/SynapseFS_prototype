@@ -22,9 +22,6 @@ Git-like operations (`commit`, `checkout`, `branch`, `merge`, `push`, `pull`) ov
 - **Peer-to-peer sync** — HTTP peers exchange only missing content-addressed blocks;
   interrupted syncs resume without re-transfer and can never corrupt either side.
 
-Deep technical documentation (architecture, math, storage format, trade-offs):
-**[documentation.md](documentation.md)**. Audit + benchmarks: **[report.md](report.md)**.
-
 ---
 
 ## Setup from scratch
