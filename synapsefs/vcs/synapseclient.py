@@ -22,6 +22,7 @@ Usage:
 import os
 import sys
 import glob
+import json
 import argparse
 import time
 from datetime import datetime
@@ -210,7 +211,10 @@ def cmd_verify(args):
         print(f"  Commits verified: {num_commits}")
         print(f"  Blobs verified:   {num_blobs}")
         print(f"  Time:             {elapsed:.2f}s")
-    except ValueError as e:
+    # A *missing* tree or commit object surfaces as FileNotFoundError from
+    # storage.read(), not ValueError, so it used to bypass this handler entirely and
+    # dump a raw traceback -- the one failure mode `verify` could not report cleanly.
+    except (ValueError, FileNotFoundError) as e:
         elapsed = time.time() - start
         print(f"\033[31m✗ Verification FAILED ({elapsed:.2f}s)\033[0m")
         print(f"  {e}", file=sys.stderr)
@@ -335,34 +339,60 @@ def cmd_serve(args):
         server.server_close()
 
 
+def _peer_error(e) -> str:
+    """Render a transport/HTTP failure as one readable line."""
+    import urllib.error
+    if isinstance(e, urllib.error.HTTPError):
+        detail = ""
+        try:
+            body = json.loads(e.read().decode("utf-8"))
+            detail = f" — {body.get('error', '')}".rstrip(" —")
+        except Exception:
+            pass
+        return f"peer rejected the request (HTTP {e.code}){detail}"
+    if isinstance(e, urllib.error.URLError):
+        return f"could not reach peer: {e.reason}"
+    return str(e)
+
+
 def cmd_pull(args):
     """Fetch a branch from a remote peer."""
+    import urllib.error
     from synapsefs.net.sync import SynapseSyncClient
 
     repo_dir = _find_repo()
     client = SynapseSyncClient(repo_dir)
     try:
-        result = client.fetch(args.url, branch=args.branch)
-    except ValueError as e:
-        print(f"Error: {e}", file=sys.stderr)
+        result = client.fetch(args.url, branch=args.branch, force=args.force)
+    # Only ValueError was caught, so an HTTP/transport failure (a 404 for an object the
+    # peer advertised, an unreachable host) printed a traceback instead of an error.
+    except (ValueError, urllib.error.URLError, OSError) as e:
+        print(f"Error: {_peer_error(e)}", file=sys.stderr)
         sys.exit(1)
     print(f"Pulled '{args.branch}' from {args.url}")
     print(f"  Remote head:          {result['remote_head'][:12]}")
     print(f"  Objects reachable:    {result['total_objects']}")
     print(f"  Objects transferred:  {result['transferred_objects']} "
           f"({_format_bytes(result['transferred_bytes'])})")
+    if result.get("forced"):
+        print("  Note: local branch was force-updated; previous local commits are "
+              "now unreferenced.")
 
 
 def cmd_push(args):
     """Upload a branch to a remote peer."""
+    import urllib.error
     from synapsefs.net.sync import SynapseSyncClient
 
     repo_dir = _find_repo()
     client = SynapseSyncClient(repo_dir)
     try:
         result = client.push(args.url, branch=args.branch)
-    except ValueError as e:
-        print(f"Error: {e}", file=sys.stderr)
+    # A non-fast-forward rejection is a 409 HTTPError and a read-only peer can drop the
+    # connection outright; neither is a ValueError, so both used to escape as a raw
+    # traceback rather than a one-line explanation of what the peer said.
+    except (ValueError, urllib.error.URLError, OSError) as e:
+        print(f"Error: {_peer_error(e)}", file=sys.stderr)
         sys.exit(1)
     print(f"Pushed '{args.branch}' to {args.url}")
     print(f"  Local head:           {result['local_head'][:12]}")
@@ -454,6 +484,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_pull = subparsers.add_parser("pull", help="Fetch a branch from a remote peer")
     p_pull.add_argument("url", help="Peer URL, e.g. http://host:9418")
     p_pull.add_argument("--branch", default="main", help="Branch to fetch (default: main)")
+    p_pull.add_argument("--force", action="store_true",
+                        help="Adopt the peer's branch even if it would discard local "
+                             "commits (non-fast-forward)")
 
     # push
     p_push = subparsers.add_parser("push", help="Upload a branch to a remote peer")

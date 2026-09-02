@@ -1,0 +1,1 @@
+"""SynapseFS core subpackage."""

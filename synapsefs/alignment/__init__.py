@@ -1,0 +1,1 @@
+"""SynapseFS alignment subpackage."""

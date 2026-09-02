@@ -2,16 +2,49 @@ import torch
 import numpy as np
 import lzma
 import os
+import warnings
 import zlib
 from torch.utils.cpp_extension import load
 
 _range_coder = None
+def _warn_if_extension_is_stale(ext) -> None:
+    """
+    Warn when the compiled extension predates `csrc/range_coder.cpp`.
+
+    A stale build is silently wrong rather than loudly broken: an editable install
+    keeps serving the old `.so`, most code paths still work, and the only symptom is
+    an obscure `TypeError` deep inside a decoder -- which, through a FUSE mount,
+    surfaces to the caller as a generic `EIO`/"Input/output error" that reads exactly
+    like a kernel or filesystem problem. This check turns that into one clear sentence.
+
+    Best-effort by construction: a wheel install has no `csrc/` next to the extension,
+    in which case there is nothing to compare and nothing is reported.
+    """
+    try:
+        src = os.path.join(os.path.dirname(__file__), "csrc", "range_coder.cpp")
+        so = getattr(ext, "__file__", None)
+        if not so or not os.path.exists(src) or not os.path.exists(so):
+            return
+        if os.path.getmtime(src) > os.path.getmtime(so):
+            warnings.warn(
+                f"The compiled range coder ({os.path.basename(so)}) is older than its "
+                f"source (csrc/range_coder.cpp). You are running a stale build; "
+                f"rebuild with `pip install -e . --no-build-isolation` or you may hit "
+                f"decoder TypeErrors that surface as EIO through a FUSE mount.",
+                RuntimeWarning,
+                stacklevel=3,
+            )
+    except OSError:
+        pass
+
+
 def get_range_coder():
     global _range_coder
     if _range_coder is None:
         try:
             from synapsefs.core import range_coder_ext
             _range_coder = range_coder_ext
+            _warn_if_extension_is_stale(_range_coder)
         except ImportError:
             src_path = os.path.join(os.path.dirname(__file__), "csrc", "range_coder.cpp")
             if os.path.exists(src_path):

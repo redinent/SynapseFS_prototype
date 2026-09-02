@@ -17,8 +17,14 @@ dependencies = [
 [project.scripts]
 synapse = "synapsefs.vcs.synapseclient:main"
 
-[tool.setuptools]
-packages = ["synapsefs"]
+# Discover every subpackage rather than listing only the top level. An explicit
+# `packages = ["synapsefs"]` shipped a wheel containing just `synapsefs/__init__.py`
+# and the compiled extension -- and since that __init__ imports synapsefs.core,
+# synapsefs.alignment, synapsefs.io and synapsefs.parser, the installed wheel raised
+# ModuleNotFoundError on `import synapsefs`. Editable installs hid this because they
+# resolve against the source tree.
+[tool.setuptools.packages.find]
+include = ["synapsefs*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

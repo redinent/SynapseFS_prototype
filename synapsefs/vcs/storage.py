@@ -1,9 +1,31 @@
 import os
+import re
 import time
 import errno
 import hashlib
 import tempfile
 from abc import ABC, abstractmethod
+
+#: A content address is exactly one sha256 hex digest. Anything else must never reach
+#: the filesystem: `_get_path` splits a hash into `<first two chars>/<rest>` and joins
+#: it onto the objects directory, and `os.path.join` discards every component before an
+#: absolute one -- so a hash of "../etc/passwd" resolves to literally "/etc/passwd".
+#: A served repository turned that into an unauthenticated arbitrary file read
+#: (`GET /objects/../etc/passwd` returned the file on a *read-only* peer). Validating
+#: here, at the single choke point every read and write funnels through, closes it for
+#: all callers rather than relying on each one to sanitise its own input.
+_HASH_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+class InvalidObjectHashError(ValueError):
+    """Raised when a supposed content address is not a sha256 hex digest."""
+
+
+def validate_object_hash(obj_hash) -> str:
+    if not isinstance(obj_hash, str) or not _HASH_RE.match(obj_hash):
+        raise InvalidObjectHashError(
+            f"Not a valid sha256 object hash: {obj_hash!r}")
+    return obj_hash
 
 try:
     import fcntl
@@ -41,13 +63,18 @@ class LocalAtomicStorage(StorageBackend):
         os.makedirs(self.tmp_dir, exist_ok=True)
 
     def _get_path(self, obj_hash: str) -> str:
+        validate_object_hash(obj_hash)
         return os.path.join(self.objects_dir, obj_hash[:2], obj_hash[2:])
 
     def get_path(self, obj_hash: str) -> str:
         return self._get_path(obj_hash)
 
     def exists(self, obj_hash: str) -> bool:
-        return os.path.exists(self._get_path(obj_hash))
+        # A query, not an assertion: an unparseable address simply is not present.
+        try:
+            return os.path.exists(self._get_path(obj_hash))
+        except InvalidObjectHashError:
+            return False
 
     def write(self, data: bytes) -> str:
         obj_hash = hashlib.sha256(data).hexdigest()

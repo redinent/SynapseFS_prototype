@@ -1,9 +1,29 @@
 import os
+import re
 import time
 from typing import Optional, List, Dict, Tuple
 from .storage import LocalAtomicStorage, RepoWriteLock
 from .object_store import ObjectStore
 from .models import Tree, Commit, TreeEntry
+
+#: Branch names become filenames under `.synapsefs/refs/`. Without this, a pushed ref
+#: named `../../pwned` escaped the refs directory entirely (`update_branch` joins the
+#: name straight onto `refs_dir`), letting a peer create files at chosen paths in the
+#: repository. Keep it to the characters a branch legitimately needs.
+_BRANCH_RE = re.compile(r"^[A-Za-z0-9._-][A-Za-z0-9._/-]*$")
+
+
+class InvalidBranchNameError(ValueError):
+    """Raised when a branch name is not a safe, single-segment-ish ref name."""
+
+
+def validate_branch_name(name) -> str:
+    if (not isinstance(name, str) or not name or len(name) > 255
+            or not _BRANCH_RE.match(name)
+            or name.startswith("/") or name.endswith("/")
+            or ".." in name or "//" in name):
+        raise InvalidBranchNameError(f"Invalid branch name: {name!r}")
+    return name
 
 
 class MergeConflictError(ValueError):
@@ -106,10 +126,15 @@ class SynapseVCS:
         self.backend.atomic_write_ref(self.head_path, self.DETACHED_PREFIX + commit_hash)
     
     def update_branch(self, branch_name: str, commit_hash: str):
+        validate_branch_name(branch_name)
         ref_path = os.path.join(self.refs_dir, branch_name)
         self.backend.atomic_write_ref(ref_path, commit_hash)
-    
+
     def get_branch(self, branch_name: str) -> Optional[str]:
+        try:
+            validate_branch_name(branch_name)
+        except InvalidBranchNameError:
+            return None
         ref_path = os.path.join(self.refs_dir, branch_name)
         if os.path.exists(ref_path):
             with open(ref_path, 'r') as f:
@@ -195,7 +220,23 @@ class SynapseVCS:
         RAM cost. The path is read-only as far as the differ is concerned.
         """
         anchor_tree = self.store.load_tree(self.store.load_commit(anchor_hash).tree_hash)
-        return self.backend.get_path(anchor_tree.entries[filename].hash)
+        anchor_blob = anchor_tree.entries[filename].hash
+
+        # Verify before differing against it. `get_path` hands back raw bytes with no
+        # integrity check, and every delta taken against a corrupted anchor encodes
+        # that corruption *as if it were real content*. The resulting objects all hash
+        # correctly, so `verify()` reports a clean repository forever while checkout
+        # silently returns a checkpoint that never existed -- a byte-exactness
+        # (clause 1.f) violation no later verification can detect. The differ is about
+        # to stream this whole file several times during alignment anyway, so one
+        # sha256 pass is cheap relative to the operation it guards.
+        if not self.backend.verify_blob_streaming(anchor_blob):
+            raise ValueError(
+                f"CORRUPTION DETECTED: anchor blob for '{filename}' in commit "
+                f"{anchor_hash[:12]}... (hash: {anchor_blob[:16]}...) failed "
+                f"verification; refusing to compute a delta against it."
+            )
+        return self.backend.get_path(anchor_blob)
     
     def commit(self, file_paths: List[str], message: str) -> str:
         """
@@ -359,6 +400,25 @@ class SynapseVCS:
 
     def reachable_objects(self) -> set:
         """Every object hash reachable from any branch ref or from a detached HEAD."""
+        reachable, _unreadable = self.reachable_objects_detailed()
+        return reachable
+
+    def reachable_objects_detailed(self) -> Tuple[set, List[str]]:
+        """
+        `(reachable, unreadable)` over every branch ref and any detached HEAD.
+
+        `unreadable` lists objects the walk needed but could not load. This used to be
+        swallowed with a bare `continue`, which silently amputated the entire subgraph
+        beneath a missing or corrupt commit -- and `gc(prune_objects=True)` deletes
+        exactly what this method does not return. Measured: deleting one mid-history
+        commit object dropped the reachable set from 15 to 6, after which `gc --prune`
+        removed 8 objects *including the full-blob anchor*, leaving HEAD permanently
+        unreconstructable. One recoverable object loss became total history loss.
+
+        `TreeEntry.base_commit` is walked as a real edge for the same reason it is in
+        `net/protocol.py`: an anchor is not garbage just because nothing links to it
+        through `parents`.
+        """
         roots = [h for h in (self.get_branch(b) for b in self.list_branches()) if h]
         if self.is_detached():
             head = self.get_head_commit()
@@ -366,25 +426,43 @@ class SynapseVCS:
                 roots.append(head)
 
         reachable: set = set()
+        unreadable: List[str] = []
+        seen: set = set()
         stack = list(roots)
         while stack:
             commit_hash = stack.pop()
-            if commit_hash in reachable or not self.backend.exists(commit_hash):
+            if commit_hash in seen:
                 continue
-            reachable.add(commit_hash)
+            seen.add(commit_hash)
+
+            if not self.backend.exists(commit_hash):
+                unreadable.append(commit_hash)
+                continue
             try:
                 commit = self.store.load_commit(commit_hash)
             except (ValueError, FileNotFoundError):
+                unreadable.append(commit_hash)
                 continue
-            reachable.add(commit.tree_hash)
-            try:
-                tree = self.store.load_tree(commit.tree_hash)
-            except (ValueError, FileNotFoundError):
-                continue
-            for entry in tree.entries.values():
-                reachable.add(entry.hash)
+            reachable.add(commit_hash)
+
+            if not self.backend.exists(commit.tree_hash):
+                unreadable.append(commit.tree_hash)
+            else:
+                try:
+                    tree = self.store.load_tree(commit.tree_hash)
+                except (ValueError, FileNotFoundError):
+                    unreadable.append(commit.tree_hash)
+                else:
+                    reachable.add(commit.tree_hash)
+                    for entry in tree.entries.values():
+                        if self.backend.exists(entry.hash):
+                            reachable.add(entry.hash)
+                        else:
+                            unreadable.append(entry.hash)
+                        if entry.base_commit:
+                            stack.append(entry.base_commit)
             stack.extend(commit.parents)
-        return reachable
+        return reachable, unreadable
 
     def gc(self, prune_objects: bool = False, min_age_seconds: float = 0.0) -> Dict[str, int]:
         """
@@ -406,7 +484,20 @@ class SynapseVCS:
             objects_removed = 0
             objects_bytes = 0
             if prune_objects:
-                reachable = self.reachable_objects()
+                reachable, unreadable = self.reachable_objects_detailed()
+                if unreadable:
+                    # Refuse to delete anything while part of the graph is unreadable.
+                    # Everything under a hole looks unreachable, so pruning here would
+                    # turn one recoverable missing object into the deletion of every
+                    # anchor beneath it. Repair (e.g. `synapse pull`) comes first.
+                    raise ValueError(
+                        f"Refusing to prune: {len(unreadable)} object(s) reachable from "
+                        f"a ref could not be read, e.g. {unreadable[0][:16]}... "
+                        f"Objects beneath a missing or corrupt object cannot be "
+                        f"distinguished from garbage, so pruning now could delete live "
+                        f"history. Restore the missing object(s) first "
+                        f"(e.g. `synapse pull` from a peer), then re-run."
+                    )
                 for obj_hash in list(self.backend.list_objects()):
                     if obj_hash in reachable:
                         continue
@@ -465,31 +556,59 @@ class SynapseVCS:
             raise ValueError(f"{label} does not exist or has no commits.")
         
         visited: set = set()
+        # A blob is content-addressed, so verifying it twice can only ever produce the
+        # same answer. `_commit_locked` carries every untouched file forward into each
+        # new tree, so without this set a frozen 14 GB anchor is re-hashed once per
+        # commit in the history -- measured at 11x read amplification over 11 commits
+        # (738 MB hashed for 67 MB of distinct data), growing linearly with history
+        # length. It also means the reported count is distinct blobs, not references.
+        verified_blobs: set = set()
         stack = [head_commit]
         commit_count = 0
-        blob_count = 0
-        
+
         while stack:
             curr_hash = stack.pop()
             if curr_hash in visited:
                 continue
-            
+
             commit = self.store.load_commit(curr_hash)
             tree = self.store.load_tree(commit.tree_hash)
             commit_count += 1
-            
+
             for blob_name, entry in tree.entries.items():
+                # A delta is only as good as the anchor it reconstructs against, and
+                # `base_commit` is not covered by the parent walk by construction --
+                # only by an invariant nothing enforces. Check it explicitly.
+                if entry.blob_type == "syndiff" and entry.base_commit:
+                    if not self.backend.exists(entry.base_commit):
+                        raise ValueError(
+                            f"MISSING OBJECT: blob '{blob_name}' in commit "
+                            f"{curr_hash[:12]}... is a delta against anchor commit "
+                            f"{entry.base_commit[:16]}..., which is not present. The "
+                            f"file cannot be reconstructed."
+                        )
+                if entry.hash in verified_blobs:
+                    continue
+                # Distinguish "gone" from "corrupt": these need opposite responses
+                # (re-fetch from a peer vs. investigate local storage), and
+                # verify_blob_streaming collapses both into False.
+                if not self.backend.exists(entry.hash):
+                    raise ValueError(
+                        f"MISSING OBJECT: blob '{blob_name}' "
+                        f"(hash: {entry.hash[:16]}...) referenced by commit "
+                        f"{curr_hash[:12]}... is not present in the object store."
+                    )
                 if not self.backend.verify_blob_streaming(entry.hash):
                     raise ValueError(
                         f"CORRUPTION DETECTED: Hash mismatch for blob '{blob_name}' "
                         f"(hash: {entry.hash[:16]}...) in commit {curr_hash[:12]}..."
                     )
-                blob_count += 1
-            
+                verified_blobs.add(entry.hash)
+
             visited.add(curr_hash)
             stack.extend(commit.parents)
-        
-        return True, commit_count, blob_count
+
+        return True, commit_count, len(verified_blobs)
     
     # ==========================================
     # MERGE

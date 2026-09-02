@@ -36,3 +36,5 @@ benchmark*.py
 benchmarks/
 benchmark/
 docs/prototype_adit.md
+
+docs/CLI.md
