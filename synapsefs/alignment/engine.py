@@ -306,43 +306,85 @@ def align_models_pcd_streaming(
                 N = g.size
                 M = torch.zeros((N, N), dtype=torch.float32, device=device)
                 
+                CHUNK_SIZE = 100_000
                 for ax in g.axes:
-                    # Stream this tensor pair and stage on device
-                    ta = reader_a.get_tensor(ax.tensor_name).to(device).float()
-                    tb = reader_b.get_tensor(ax.tensor_name).to(device).float()
+                    ta_full = reader_a.get_tensor(ax.tensor_name)
+                    tb_full = reader_b.get_tensor(ax.tensor_name)
                     
-                    # Apply any active permutations on the OTHER axes of tb
                     other_axis = 1 if ax.axis == 0 else 0
                     other_key = (ax.tensor_name, other_axis)
+                    p_full = None
                     if other_key in tensor_axis_to_group:
                         other_gid, other_block = tensor_axis_to_group[other_key]
-                        p_other = perms[other_gid]
-                        tb = apply_permutation_to_tensor(tb, p_other, other_axis, other_block)
+                        p_other = perms[other_gid].cpu()
+                        
+                        if ax.axis == 0 and ta_full.ndim == 4:
+                            spatial = ta_full.shape[2] * ta_full.shape[3]
+                            p_full = expand_block_permutation(p_other, other_block * spatial)
+                        else:
+                            p_full = expand_block_permutation(p_other, other_block)
 
                     if ax.axis == 0:
-                        if ta.ndim == 2:
-                            M += torch.mm(ta, tb.t())
-                        elif ta.ndim == 4:
-                            ta_2d = ta.reshape(ta.shape[0], -1)
-                            tb_2d = tb.reshape(tb.shape[0], -1)
-                            M += torch.mm(ta_2d, tb_2d.t())
-                        elif ta.ndim == 1:
-                            M += torch.outer(ta, tb)
+                        if ta_full.ndim == 1:
+                            ta_chunk = ta_full.to(device).float()
+                            tb_chunk = tb_full.to(device).float()
+                            M += torch.outer(ta_chunk, tb_chunk)
+                            del ta_chunk, tb_chunk
+                        else:
+                            ta_flat = ta_full.view(ta_full.shape[0], -1)
+                            tb_flat = tb_full.view(tb_full.shape[0], -1)
+                            D = ta_flat.shape[1]
+                            chunk_cols = max(1, CHUNK_SIZE // max(1, ta_flat.shape[0]))
+                            for start in range(0, D, chunk_cols):
+                                end = min(D, start + chunk_cols)
+                                ta_chunk = ta_flat[:, start:end].to(device).float()
+                                if p_full is not None:
+                                    p_chunk = p_full[start:end].to(tb_flat.device)
+                                    tb_chunk = tb_flat.index_select(1, p_chunk).to(device).float()
+                                else:
+                                    tb_chunk = tb_flat[:, start:end].to(device).float()
+                                M += torch.mm(ta_chunk, tb_chunk.t())
+                                del ta_chunk, tb_chunk
                     elif ax.axis == 1:
-                        if ta.ndim == 2:
-                            M += _linear_input_gram(ta, tb, N, ax.block_size)
-                        elif ta.ndim == 4:
-                            ta_in = ta.permute(1, 0, 2, 3).reshape(ta.shape[1], -1)
-                            tb_in = tb.permute(1, 0, 2, 3).reshape(tb.shape[1], -1)
-                            M += torch.mm(ta_in, tb_in.t())
+                        inner_size = ta_full.numel() // ta_full.shape[0] if ta_full.shape[0] > 0 else 1
+                        chunk_rows = max(1, CHUNK_SIZE // max(1, inner_size))
+                        for start in range(0, ta_full.shape[0], chunk_rows):
+                            end = min(ta_full.shape[0], start + chunk_rows)
+                            ta_chunk = ta_full[start:end].to(device).float()
+                            if p_full is not None:
+                                p_chunk = p_full[start:end].to(tb_full.device)
+                                tb_chunk = tb_full.index_select(0, p_chunk).to(device).float()
+                            else:
+                                tb_chunk = tb_full[start:end].to(device).float()
                             
-                    del ta, tb
+                            if ta_full.ndim == 2:
+                                M += _linear_input_gram(ta_chunk, tb_chunk, N, ax.block_size)
+                            elif ta_full.ndim == 4:
+                                ta_in = ta_chunk.permute(1, 0, 2, 3).reshape(ta_chunk.shape[1], -1)
+                                tb_in = tb_chunk.permute(1, 0, 2, 3).reshape(tb_chunk.shape[1], -1)
+                                M += torch.mm(ta_in, tb_in.t())
+                            del ta_chunk, tb_chunk
                     
+                    del ta_full, tb_full
+                    reader_a.drop_tensor(ax.tensor_name)
+                    reader_b.drop_tensor(ax.tensor_name)
+                    
+                    import gc
+                    gc.collect()
+                    import ctypes
+                    try: ctypes.CDLL('libc.so.6').malloc_trim(0)
+                    except Exception: pass
                 new_p = align_hungarian(-M.cpu(), maximize=False).to(device)
                 if not torch.equal(new_p, perms[g.group_id]):
                     any_changed = True
                     perms[g.group_id] = new_p
-                    
+            # Explicitly force CPython to drop transient reference cycles
+            import gc
+            gc.collect()
+            import ctypes
+            try: ctypes.CDLL('libc.so.6').malloc_trim(0)
+            except Exception: pass
+            
             if not any_changed:
                 converged = True
                 break

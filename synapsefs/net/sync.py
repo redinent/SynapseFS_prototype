@@ -85,8 +85,12 @@ class SynapsePeerHandler(BaseHTTPRequestHandler):
         self.close_connection = True
         self._send_json({"error": reason}, status=status)
 
+    def address_string(self):
+        """Override to prevent slow reverse-DNS lookups on every request."""
+        return self.client_address[0]
+
     # ------------------------------------------------------------------
-    # GET
+    # Dispatchers
     # ------------------------------------------------------------------
 
     def do_GET(self):

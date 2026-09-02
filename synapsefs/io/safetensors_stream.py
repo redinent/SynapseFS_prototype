@@ -35,36 +35,51 @@ class LazySafetensorsReader:
         self.drop_pages_after_read = drop_pages_after_read
         self.file_path = file_path
         self.f = open(file_path, "rb")
-        self.header_len = struct.unpack("<Q", self.f.read(8))[0]
-        self.raw_header_bytes = self.f.read(self.header_len)
+        
+        # Read the 8-byte header length
+        length_bytes = self.f.read(8)
+        if len(length_bytes) != 8:
+            raise ValueError(f"File too short to contain safetensors header: {file_path}")
+        header_len = struct.unpack("<Q", length_bytes)[0]
+        
+        # Read the JSON header
+        self.raw_header_bytes = self.f.read(header_len)
         self.header = json.loads(self.raw_header_bytes.decode("utf-8"))
-        self.data_start = 8 + self.header_len
+        
+        # The tensor data begins immediately after the header
+        self.data_start = 8 + header_len
+        
+        # We mmap the entire file read-only.
+        # This keeps it out-of-core: the OS pages in just the chunks we read.
         self.mm = mmap.mmap(self.f.fileno(), 0, access=mmap.ACCESS_READ)
         
     def get_tensor(self, name: str) -> torch.Tensor:
         if name not in self.header:
             raise KeyError(f"Tensor '{name}' not found in {self.file_path}")
-        info = self.header[name]
-        dtype_str = info["dtype"]
+        entry = self.header[name]
+        dtype_str = entry["dtype"]
         if dtype_str not in self.DTYPE_MAP:
             raise ValueError(f"Unsupported dtype '{dtype_str}' in {self.file_path}")
         dtype = self.DTYPE_MAP[dtype_str]
-        shape = tuple(info["shape"])
-        start_off, end_off = info["data_offsets"]
+        shape = tuple(entry["shape"])
+        start_off, end_off = entry["data_offsets"]
         abs_start = self.data_start + start_off
         abs_end = self.data_start + end_off
         
-        # One copy, not three. The previous `bytearray(self.mm[a:b])` materialised a
-        # bytes slice, copied it into a bytearray, and then `.clone()`d the tensor on
-        # top -- three transient copies of every tensor, which is most of why peak RSS
-        # measured ~3.5x the checkpoint size. `torch.frombuffer` over a single
-        # writable bytearray built straight from the mmap range keeps exactly one.
-        buf = bytearray(abs_end - abs_start)
-        with memoryview(buf) as dst, memoryview(self.mm)[abs_start:abs_end] as src:
-            dst[:] = src
-        if self.drop_pages_after_read:
-            self._drop_range(abs_start, abs_end)
-        return torch.frombuffer(buf, dtype=dtype).view(shape)
+        # Return a zero-copy view of the file-backed mmap.
+        # This prevents duplicating the data into an anonymous mmap or bytearray.
+        view = memoryview(self.mm)[abs_start:abs_end]
+        return torch.frombuffer(view, dtype=dtype).view(shape)
+
+    def drop_tensor(self, name: str):
+        """Release the mmap pages for a specific tensor. Best-effort."""
+        if not self.drop_pages_after_read:
+            return
+        entry = self.header[name]
+        start_off, end_off = entry["data_offsets"]
+        abs_start = self.data_start + start_off
+        abs_end = self.data_start + end_off
+        self._drop_range(abs_start, abs_end)
 
     def _drop_range(self, start: int, end: int):
         """Release the mmap pages fully covered by [start, end). Best-effort."""
@@ -72,8 +87,12 @@ class LazySafetensorsReader:
             page = mmap.PAGESIZE
         except AttributeError:  # pragma: no cover
             return
-        aligned_start = ((start + page - 1) // page) * page
-        aligned_end = (end // page) * page
+            
+        # Round OUTWARDS to ensure the entire tensor is dropped from RSS, 
+        # even if it means re-faulting an overlap page for the next tensor.
+        aligned_start = (start // page) * page
+        aligned_end = ((end + page - 1) // page) * page
+        
         if aligned_end <= aligned_start:
             return
         try:
@@ -95,7 +114,10 @@ class LazySafetensorsReader:
 
     def close(self):
         if not self.f.closed:
-            self.mm.close()
+            try:
+                self.mm.close()
+            except BufferError:
+                pass
             self.f.close()
 
     def __enter__(self):

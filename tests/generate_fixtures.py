@@ -145,7 +145,7 @@ def _fixture_depth_key(name: str):
     return (1, [], name) if not nums else (0, nums, name)
 
 
-def permute_checkpoint(tensors: Dict[str, Tuple[np.ndarray, str]], seed: int = 123) -> Dict[str, Tuple[np.ndarray, str]]:
+def permute_checkpoint(tensors: Dict[str, Tuple[np.ndarray, str]], seed: int = 123, return_perms: bool = False):
     """
     Applies random, **function-preserving** neuron permutations to a checkpoint.
 
@@ -171,9 +171,16 @@ def permute_checkpoint(tensors: Dict[str, Tuple[np.ndarray, str]], seed: int = 1
     A group is permuted only when a consumer for it exists; the final layer's output
     ordering is part of the model's interface, not a free relabelling, so it is left
     alone.
+
+    `return_perms=True` additionally returns `{weight_name: perm}` -- the ground-truth
+    relabelling applied to each weight's output axis, i.e. `target_row[i] ==
+    base_row[perm[i]]`. Benchmarks need this to score permutation-recovery accuracy
+    against a known answer; nothing in the shipped pipeline consumes it, and the
+    default return value is unchanged so existing callers are unaffected.
     """
     rng = np.random.RandomState(seed)
     result = {k: (v[0].copy(), v[1]) for k, v in tensors.items()}
+    applied_perms: Dict[str, np.ndarray] = {}
 
     weight_names = sorted(
         [k for k in tensors if "weight" in k and tensors[k][0].ndim >= 2],
@@ -206,6 +213,7 @@ def permute_checkpoint(tensors: Dict[str, Tuple[np.ndarray, str]], seed: int = 1
             continue
 
         perm = rng.permutation(out_dim)
+        applied_perms[wname] = perm.copy()
 
         result[wname] = (arr[perm], dtype)
 
@@ -236,6 +244,8 @@ def permute_checkpoint(tensors: Dict[str, Tuple[np.ndarray, str]], seed: int = 1
         elif next_arr.ndim == 4:
             result[consumer] = (next_arr[:, perm, :, :], next_dtype)
 
+    if return_perms:
+        return result, applied_perms
     return result
 
 

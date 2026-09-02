@@ -12,10 +12,6 @@ from synapsefs.vcs.vcs import SynapseVCS
 from synapsefs.mount.virtual_reader import VirtualSafetensorsReader
 
 try:
-    # fusepy raises OSError('Unable to find libfuse') at import time when the shared
-    # library is absent, not ImportError. Catching only ImportError made this whole
-    # module unimportable on such a host -- including for the pure-Python
-    # VirtualSafetensorsReader paths that need no libfuse at all.
     from fuse import FUSE, FuseOSError, Operations, LoggingMixIn
     _FUSE_AVAILABLE = True
 except (ImportError, OSError):
@@ -33,16 +29,19 @@ class SynapseFuseOperations(Operations):
     BLOCK_SIZE = 4096
 
     def __init__(self, vcs: SynapseVCS, commit_or_branch: str):
+        #load the commit or the branch
         self.uid = os.getuid()
         self.gid = os.getgid()
         self.vcs = vcs
         self.commit_hash = vcs.get_branch(commit_or_branch) or commit_or_branch
         self.commit = vcs.store.load_commit(self.commit_hash)
         self.tree = vcs.store.load_tree(self.commit.tree_hash)
-        
+        #stores the readers for each file
         self.readers: Dict[str, VirtualSafetensorsReader] = {}
+        #stores the metadata for each file
         self.files_meta: Dict[str, int] = {}
-        self.mapped_files = [] # Keep file objects and mmaps alive
+        #stores the mapped files
+        self.mapped_files = []
         self._init_virtual_readers()
 
     def __del__(self):
