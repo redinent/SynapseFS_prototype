@@ -1,130 +1,220 @@
-import torch
+"""Isomorphic alignment engine + .syndiff artifact: recovery accuracy and byte-exactness."""
+import os
+
 import pytest
+import torch
 
-from synapsefs.alignment.hungarian.align import align_hungarian
-from synapsefs.alignment.engine import align_models_pcd, UnalignableCheckpointsError
-from synapsefs.parser.topology import infer_permutation_groups
+from synapsefs.alignment.engine import (
+    align_models_pcd,
+    align_models_pcd_streaming,
+    UnalignableCheckpointsError,
+)
+from synapsefs.core.artifact import create_diff_artifact, apply_diff_artifact
+from synapsefs.io.safetensors_stream import file_sha256
+from synapsefs.parser.topology import (
+    parse_safetensors_header,
+    infer_permutation_groups,
+    load_config,
+    find_config_for_checkpoint,
+)
 
-def test_hungarian_alignment():
-    # Setup dummy cost matrix where the ideal matching is a shift of 1
-    cost_matrix = torch.tensor([
-        [10.,  1., 10., 10., 10.],
-        [10., 10.,  1., 10., 10.],
-        [10., 10., 10.,  1., 10.],
-        [10., 10., 10., 10.,  1.],
-        [ 1., 10., 10., 10., 10.]
-    ])
-    permutation = align_hungarian(cost_matrix, maximize=False)
-    expected = torch.tensor([1, 2, 3, 4, 0])
-    assert torch.equal(permutation, expected)
+from fixture_models import (
+    make_mlp, make_cnn, permute_mlp, permute_cnn, perturb, save_checkpoint,
+)
 
-def test_pcd_alignment_mlp():
-    torch.manual_seed(42)
-    dtype = torch.float16
-    
-    # 3-layer MLP
-    W1 = torch.randn(128, 64, dtype=dtype) * 0.02
-    b1 = torch.randn(128, dtype=dtype) * 0.01
-    W2 = torch.randn(64, 128, dtype=dtype) * 0.02
-    b2 = torch.randn(64, dtype=dtype) * 0.01
-    W3 = torch.randn(10, 64, dtype=dtype) * 0.02
-    b3 = torch.randn(10, dtype=dtype) * 0.01
 
-    model_a = {
-        "fc1.weight": W1, "fc1.bias": b1,
-        "fc2.weight": W2, "fc2.bias": b2,
-        "fc3.weight": W3, "fc3.bias": b3
-    }
+def _groups_for(path):
+    shapes = parse_safetensors_header(path)
+    cfg = load_config(find_config_for_checkpoint(path))
+    return infer_permutation_groups(shapes, config=cfg)
 
-    P1 = torch.randperm(128)
-    P2 = torch.randperm(64)
-    inv_P1 = torch.argsort(P1)
-    inv_P2 = torch.argsort(P2)
 
-    model_b = {
-        "fc1.weight": W1[P1] + torch.randn_like(W1) * 0.0001,
-        "fc1.bias": b1[P1] + torch.randn_like(b1) * 0.0001,
-        "fc2.weight": W2[P2][:, P1] + torch.randn_like(W2) * 0.0001,
-        "fc2.bias": b2[P2] + torch.randn_like(b2) * 0.0001,
-        "fc3.weight": W3[:, P2] + torch.randn_like(W3) * 0.0001,
-        "fc3.bias": b3 + torch.randn_like(b3) * 0.0001
-    }
+# ---------------------------------------------------------------------------
+# Permutation recovery
+# ---------------------------------------------------------------------------
 
-    shapes = {k: tuple(v.shape) for k, v in model_a.items()}
-    groups = infer_permutation_groups(shapes)
+def test_mlp_pure_permutation_recovered_exactly(tmp_path):
+    sd, cfg = make_mlp(depth=5, width=96, dtype=torch.float16, seed=10)
+    sd_perm, truth = permute_mlp(sd, seed=11)
 
-    b_aligned, perms, metrics = align_models_pcd(model_a, model_b, groups, max_iters=5)
-    
-    g0_id = groups[0].group_id
-    g1_id = groups[1].group_id
-    
-    assert torch.equal(perms[g0_id], inv_P1), "Group 1 permutation failed to recover ground truth!"
-    assert torch.equal(perms[g1_id], inv_P2), "Group 2 permutation failed to recover ground truth!"
-    assert metrics["is_alignable"] is True
-    assert metrics["correlation"] > 0.99
+    base = save_checkpoint(sd, str(tmp_path / "a.safetensors"), cfg)
+    target = save_checkpoint(sd_perm, str(tmp_path / "b.safetensors"), cfg)
 
-def test_pcd_alignment_cnn():
-    torch.manual_seed(42)
-    dtype = torch.float16
-    
-    # Conv1 -> BN1 -> Conv2
-    W1 = torch.randn(16, 3, 3, 3, dtype=dtype) * 0.02
-    b1 = torch.randn(16, dtype=dtype) * 0.01
-    bn1_w = torch.randn(16, dtype=dtype) * 0.01
-    bn1_b = torch.randn(16, dtype=dtype) * 0.01
-    bn1_mean = torch.randn(16, dtype=dtype) * 0.01
-    bn1_var = torch.randn(16, dtype=dtype) * 0.01
-    W2 = torch.randn(32, 16, 3, 3, dtype=dtype) * 0.02
-    b2 = torch.randn(32, dtype=dtype) * 0.01
+    groups = _groups_for(target)
+    perms, metrics = align_models_pcd_streaming(base, target, groups)
 
-    model_a = {
-        "conv1.weight": W1, "conv1.bias": b1,
-        "bn1.weight": bn1_w, "bn1.bias": bn1_b,
-        "bn1.running_mean": bn1_mean, "bn1.running_var": bn1_var,
-        "conv2.weight": W2, "conv2.bias": b2
-    }
+    # A pure permutation must align to zero residual distance.
+    assert metrics["final_l2_dist"] < 1e-3
+    assert metrics["correlation"] > 0.9999
+    assert metrics["is_alignable"]
 
-    P1 = torch.randperm(16)
-    inv_P1 = torch.argsort(P1)
+    # And the recovered permutation must be the exact inverse of the applied one.
+    for g in groups:
+        for i, p_true in truth.items():
+            if f"layers.{i}.weight" in g.group_id:
+                expected = torch.argsort(p_true)
+                assert torch.equal(perms[g.group_id], expected), \
+                    f"group {g.group_id}: recovered permutation differs from ground truth"
 
-    model_b = {
-        "conv1.weight": W1[P1] + torch.randn_like(W1) * 0.0001,
-        "conv1.bias": b1[P1] + torch.randn_like(b1) * 0.0001,
-        "bn1.weight": bn1_w[P1] + torch.randn_like(bn1_w) * 0.0001,
-        "bn1.bias": bn1_b[P1] + torch.randn_like(bn1_b) * 0.0001,
-        "bn1.running_mean": bn1_mean[P1] + torch.randn_like(bn1_mean) * 0.0001,
-        "bn1.running_var": bn1_var[P1] + torch.randn_like(bn1_var) * 0.0001,
-        "conv2.weight": W2[:, P1, :, :] + torch.randn_like(W2) * 0.0001,
-        "conv2.bias": b2 + torch.randn_like(b2) * 0.0001
-    }
 
-    shapes = {k: tuple(v.shape) for k, v in model_a.items()}
-    groups = infer_permutation_groups(shapes)
+def test_mlp_permutation_plus_noise_recovered(tmp_path):
+    sd, cfg = make_mlp(depth=4, width=64, dtype=torch.float16, seed=12)
+    tuned = perturb(sd, scale=5e-3, seed=13)
+    tuned_perm, truth = permute_mlp(tuned, seed=14)
 
-    b_aligned, perms, metrics = align_models_pcd(model_a, model_b, groups, max_iters=5)
-    g0_id = groups[0].group_id
-    
-    assert torch.equal(perms[g0_id], inv_P1), "CNN Conv/BN permutation failed to recover ground truth!"
-    assert metrics["is_alignable"] is True
-    assert metrics["correlation"] > 0.99
+    base = save_checkpoint(sd, str(tmp_path / "a.safetensors"), cfg)
+    target = save_checkpoint(tuned_perm, str(tmp_path / "b.safetensors"), cfg)
 
-def test_unalignable_checkpoints():
-    torch.manual_seed(42)
-    W1 = torch.randn(64, 32) * 0.02
-    W2 = torch.randn(10, 64) * 0.02
-    model_a = {"fc1.weight": W1, "fc2.weight": W2}
-    
-    # Completely unrelated random weights
-    model_unrelated = {"fc1.weight": torch.randn(64, 32) * 0.02, "fc2.weight": torch.randn(10, 64) * 0.02}
-    shapes = {k: tuple(v.shape) for k, v in model_a.items()}
-    groups = infer_permutation_groups(shapes)
+    groups = _groups_for(target)
+    perms, metrics = align_models_pcd_streaming(base, target, groups)
+    assert metrics["is_alignable"]
 
-    _, _, metrics = align_models_pcd(model_a, model_unrelated, groups, max_iters=5)
-    assert metrics["is_alignable"] is False, "Unrelated model should be detected as unalignable!"
-    
-    # Strict mode should raise error
+    hits = total = 0
+    for g in groups:
+        for i, p_true in truth.items():
+            if f"layers.{i}.weight" in g.group_id:
+                expected = torch.argsort(p_true)
+                hits += int((perms[g.group_id] == expected).sum())
+                total += expected.numel()
+    assert total > 0
+    assert hits / total == 1.0, f"permutation recovery accuracy {hits}/{total}"
+
+
+def test_in_memory_and_streaming_agree(tmp_path):
+    sd, cfg = make_mlp(depth=4, width=48, dtype=torch.float32, seed=15)
+    tuned_perm, _ = permute_mlp(perturb(sd, scale=1e-3, seed=16), seed=17)
+
+    base = save_checkpoint(sd, str(tmp_path / "a.safetensors"), cfg)
+    target = save_checkpoint(tuned_perm, str(tmp_path / "b.safetensors"), cfg)
+    groups = _groups_for(target)
+
+    _, perms_mem, m_mem = align_models_pcd(sd, tuned_perm, groups)
+    perms_str, m_str = align_models_pcd_streaming(base, target, groups,
+                                                  device=torch.device("cpu"))
+    for gid in perms_mem:
+        assert torch.equal(perms_mem[gid].cpu(), perms_str[gid].cpu())
+    assert abs(m_mem["final_l2_dist"] - m_str["final_l2_dist"]) < 1e-3
+
+
+def test_unalignable_checkpoints_detected(tmp_path):
+    # Two independently initialised models of the same architecture share no
+    # functional structure; the engine must say so rather than force a match.
+    sd_a, cfg = make_mlp(depth=4, width=64, dtype=torch.float16, seed=20)
+    sd_b, _ = make_mlp(depth=4, width=64, dtype=torch.float16, seed=999)
+
+    base = save_checkpoint(sd_a, str(tmp_path / "a.safetensors"), cfg)
+    target = save_checkpoint(sd_b, str(tmp_path / "b.safetensors"), cfg)
+
     with pytest.raises(UnalignableCheckpointsError):
-        align_models_pcd(model_a, model_unrelated, groups, max_iters=5, strict_alignable=True)
+        create_diff_artifact(base, target, str(tmp_path / "out.syndiff"),
+                             strict_alignable=True)
+    assert not os.path.exists(tmp_path / "out.syndiff")
 
-if __name__ == "__main__":
-    pytest.main([__file__])
+
+# ---------------------------------------------------------------------------
+# .syndiff artifact: byte-exact reconstruction (clause 1.f)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_artifact_roundtrip_byte_exact_mlp(tmp_path, dtype):
+    sd, cfg = make_mlp(depth=4, width=64, dtype=dtype, seed=30)
+    tuned_perm, _ = permute_mlp(perturb(sd, scale=1e-3, seed=31), seed=32)
+
+    base = save_checkpoint(sd, str(tmp_path / "base.safetensors"), cfg)
+    target = save_checkpoint(tuned_perm, str(tmp_path / "target.safetensors"), cfg)
+    diff = str(tmp_path / "d.syndiff")
+    recon = str(tmp_path / "recon.safetensors")
+
+    metrics = create_diff_artifact(base, target, diff)
+    apply_diff_artifact(base, diff, recon)
+
+    assert file_sha256(recon) == file_sha256(target), "reconstruction is not byte-exact"
+    assert metrics["artifact_ratio"] < 0.70, \
+        f"aligned near-identical models should delta well, got {metrics['artifact_ratio']:.2f}"
+
+
+def test_artifact_roundtrip_byte_exact_cnn_with_batchnorm(tmp_path):
+    # Covers conv channel permutations, BN affine + running-stat binding, the
+    # conv->flatten->linear block permutation, and int64 raw passthrough.
+    sd, cfg = make_cnn(dtype=torch.float16, seed=40)
+    tuned_perm, _ = permute_cnn(perturb(sd, scale=1e-3, seed=41), seed=42)
+
+    base = save_checkpoint(sd, str(tmp_path / "base.safetensors"), cfg)
+    target = save_checkpoint(tuned_perm, str(tmp_path / "target.safetensors"), cfg)
+    diff = str(tmp_path / "d.syndiff")
+    recon = str(tmp_path / "recon.safetensors")
+
+    metrics = create_diff_artifact(base, target, diff)
+    apply_diff_artifact(base, diff, recon)
+
+    assert file_sha256(recon) == file_sha256(target)
+    assert metrics["final_l2_dist"] < 0.5, "CNN alignment failed to undo the permutation"
+
+
+def test_artifact_roundtrip_cnn_shape_only_no_config(tmp_path):
+    # Without a config.json the shape heuristic must still find the flatten boundary.
+    sd, _ = make_cnn(dtype=torch.float16, seed=43)
+    tuned_perm, _ = permute_cnn(perturb(sd, scale=1e-3, seed=44), seed=45)
+
+    base = save_checkpoint(sd, str(tmp_path / "base.safetensors"))
+    target = save_checkpoint(tuned_perm, str(tmp_path / "target.safetensors"))
+    diff = str(tmp_path / "d.syndiff")
+    recon = str(tmp_path / "recon.safetensors")
+
+    create_diff_artifact(base, target, diff, config_path=False)
+    apply_diff_artifact(base, diff, recon)
+    assert file_sha256(recon) == file_sha256(target)
+
+
+def test_artifact_preserves_safetensors_metadata(tmp_path):
+    # Byte-exact includes the header: user __metadata__ must survive.
+    sd, cfg = make_mlp(depth=3, width=32, dtype=torch.float16, seed=50)
+    tuned, _ = permute_mlp(perturb(sd, scale=1e-3, seed=51), seed=52)
+
+    base = save_checkpoint(sd, str(tmp_path / "base.safetensors"), cfg)
+    target = save_checkpoint(tuned, str(tmp_path / "target.safetensors"), cfg,
+                             metadata={"format": "pt", "trained_by": "synapsefs-test"})
+    diff = str(tmp_path / "d.syndiff")
+    recon = str(tmp_path / "recon.safetensors")
+
+    create_diff_artifact(base, target, diff)
+    apply_diff_artifact(base, diff, recon)
+    assert file_sha256(recon) == file_sha256(target)
+
+    from safetensors import safe_open
+    with safe_open(recon, framework="pt") as f:
+        assert f.metadata()["trained_by"] == "synapsefs-test"
+
+
+def test_artifact_special_float_values_survive(tmp_path):
+    # A checkpoint containing inf/nan (diverged training, masked weights) must still
+    # reconstruct byte-exactly.
+    sd, cfg = make_mlp(depth=4, width=64, dtype=torch.float16, seed=53)
+    tuned = perturb(sd, scale=1e-3, seed=54)
+    w = tuned["layers.1.weight"].clone()
+    w[0, 0] = float("inf")
+    w[1, 1] = float("-inf")
+    w[2, 2] = float("nan")
+    w[3, 3] = -0.0
+    tuned["layers.1.weight"] = w
+
+    base = save_checkpoint(sd, str(tmp_path / "base.safetensors"), cfg)
+    target = save_checkpoint(tuned, str(tmp_path / "target.safetensors"), cfg)
+    diff = str(tmp_path / "d.syndiff")
+    recon = str(tmp_path / "recon.safetensors")
+
+    create_diff_artifact(base, target, diff)
+    apply_diff_artifact(base, diff, recon)
+    assert file_sha256(recon) == file_sha256(target)
+
+
+def test_schema_mismatch_rejected(tmp_path):
+    sd_a, cfg = make_mlp(depth=3, width=32, dtype=torch.float16, seed=60)
+    sd_b, cfg_b = make_mlp(depth=3, width=48, dtype=torch.float16, seed=60)
+
+    base = save_checkpoint(sd_a, str(tmp_path / "a.safetensors"), cfg)
+    target = save_checkpoint(sd_b, str(tmp_path / "b.safetensors"), cfg_b)
+
+    from synapsefs.core.artifact import SchemaMismatchError
+    with pytest.raises(SchemaMismatchError):
+        create_diff_artifact(base, target, str(tmp_path / "d.syndiff"))

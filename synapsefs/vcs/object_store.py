@@ -9,8 +9,22 @@ class ObjectStore:
     def __init__(self, backend: StorageBackend):
         self.backend = backend
 
+    def exists(self, obj_hash: str) -> bool:
+        return self.backend.exists(obj_hash)
+
     def save_blob(self, raw_tensor_bytes: bytes) -> str:
         return self.backend.write(raw_tensor_bytes)
+
+    def load_blob(self, obj_hash: str) -> bytes:
+        data = self.backend.read(obj_hash)
+        self._verify_hash(data, obj_hash)
+        return data
+
+    def save_blob_from_path(self, file_path: str) -> str:
+        return self.backend.write_from_path(file_path)
+
+    def load_blob_to_path(self, obj_hash: str, dest_path: str):
+        self.backend.read_to_path(obj_hash, dest_path)
 
     def save_tree(self, tree: Tree) -> str:
         data = json.dumps(asdict(tree), sort_keys=True).encode('utf-8')

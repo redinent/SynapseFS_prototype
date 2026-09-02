@@ -8,7 +8,56 @@
 #include <thread>
 #include <functional>
 
+#ifdef _MSC_VER
+#include <intrin.h>
+static inline int clz_uint32(uint32_t x) {
+    unsigned long index;
+    if (_BitScanReverse(&index, x)) {
+        return 31 - index;
+    }
+    return 32;
+}
+#else
+static inline int clz_uint32(uint32_t x) {
+    return __builtin_clz(x);
+}
+#endif
+
 using namespace std;
+
+// ---------------------------------------------------------
+// Byte-buffer input adapter
+// ---------------------------------------------------------
+// The decoders used to take `py::bytes`, which rejects every other buffer type.
+// The FUSE mount hands out `memoryview` slices over an mmap'd .syndiff so that
+// nothing is copied at mount time, and those raised
+// `TypeError: incompatible function arguments` -- every syndiff read failed with
+// EIO. Accepting `py::buffer` lets bytes, bytearray, memoryview and any other
+// C-contiguous 1-byte buffer through the same path with no copy.
+//
+// The buffer_info is held for the lifetime of the call, which keeps the exporter
+// pinned while we read from it.
+struct ByteInput {
+    py::buffer_info info;
+    const uint8_t* data;
+    size_t size;
+
+    explicit ByteInput(const py::buffer& buf) : info(buf.request()) {
+        if (info.ndim != 1) {
+            throw std::invalid_argument(
+                "expected a 1-dimensional byte buffer, got ndim=" + std::to_string(info.ndim));
+        }
+        if (info.itemsize != 1) {
+            throw std::invalid_argument(
+                "expected a buffer of single bytes, got itemsize=" + std::to_string(info.itemsize));
+        }
+        if (!info.strides.empty() && info.strides[0] != 1) {
+            throw std::invalid_argument("expected a contiguous byte buffer");
+        }
+        data = static_cast<const uint8_t*>(info.ptr);
+        size = static_cast<size_t>(info.size);
+    }
+};
 
 class RangeEncoder {
 public:
@@ -156,7 +205,7 @@ py::bytes encode_cxx(torch::Tensor t_int_delta) {
         } else {
             bool is_pos = (val > 0);
             uint32_t mag = is_pos ? (uint32_t)val : (0u - (uint32_t)val);
-            int msb = 32 - __builtin_clz(mag); 
+            int msb = 32 - clz_uint32(mag); 
             symbols[i] = is_pos ? msb : (32 + msb);
             freqs[symbols[i]]++;
             raw_bits_vec[i] = mag & ((1u << (msb - 1)) - 1);
@@ -224,10 +273,10 @@ py::bytes encode_cxx(torch::Tensor t_int_delta) {
     return py::bytes((const char*)final_out.data(), final_out.size());
 }
 
-torch::Tensor decode_cxx(py::bytes compressed_bytes, std::vector<int64_t> shape) {
-    string str = compressed_bytes;
-    const uint8_t* data = (const uint8_t*)str.data();
-    size_t size = str.size();
+torch::Tensor decode_cxx(py::buffer compressed_bytes, std::vector<int64_t> shape) {
+    ByteInput in(compressed_bytes);
+    const uint8_t* data = in.data;
+    size_t size = in.size;
 
     size_t N = 1;
     for (auto s : shape) N *= s;
@@ -350,9 +399,9 @@ static vector<uint8_t> decode_single_plane(const uint8_t* compressed, size_t com
     return out;
 }
 
-py::bytes encode_byte_grouped_cxx(py::bytes grouped_bytes, int num_planes, int plane_size) {
-    string str = grouped_bytes;
-    const uint8_t* in_data = (const uint8_t*)str.data();
+py::bytes encode_byte_grouped_cxx(py::buffer grouped_bytes, int num_planes, int plane_size) {
+    ByteInput in(grouped_bytes);
+    const uint8_t* in_data = in.data;
     vector<uint8_t> final_out;
     
     final_out.push_back((uint8_t)num_planes);
@@ -372,9 +421,9 @@ py::bytes encode_byte_grouped_cxx(py::bytes grouped_bytes, int num_planes, int p
     return py::bytes((const char*)final_out.data(), final_out.size());
 }
 
-py::bytes decode_byte_grouped_cxx(py::bytes compressed_bytes, int plane_size) {
-    string str = compressed_bytes;
-    const uint8_t* in_data = (const uint8_t*)str.data();
+py::bytes decode_byte_grouped_cxx(py::buffer compressed_bytes, int plane_size) {
+    ByteInput in(compressed_bytes);
+    const uint8_t* in_data = in.data;
     
     int num_planes = in_data[0];
     size_t pos = 1;
@@ -409,7 +458,7 @@ static inline uint8_t get_fmpp_symbol(int32_t val, int& out_raw_bits_len, uint32
     }
     bool is_pos = (val > 0);
     uint32_t mag = is_pos ? (uint32_t)val : (0u - (uint32_t)val);
-    int msb = 32 - __builtin_clz(mag);
+    int msb = 32 - clz_uint32(mag);
     if (msb == 1) {
         out_raw_bits_len = 0;
         out_raw_bits = 0;
@@ -594,9 +643,9 @@ py::bytes encode_fmpp_cxx(torch::Tensor t_int_delta) {
     return py::bytes((const char*)final_out.data(), final_out.size());
 }
 
-torch::Tensor decode_fmpp_cxx(py::bytes compressed_bytes, std::vector<int64_t> shape) {
-    string str = compressed_bytes;
-    const uint8_t* in_data = (const uint8_t*)str.data();
+torch::Tensor decode_fmpp_cxx(py::buffer compressed_bytes, std::vector<int64_t> shape) {
+    ByteInput in(compressed_bytes);
+    const uint8_t* in_data = in.data;
 
     size_t N = 1;
     for (auto s : shape) N *= s;
@@ -626,7 +675,84 @@ torch::Tensor decode_fmpp_cxx(py::bytes compressed_bytes, std::vector<int64_t> s
     return out;
 }
 
+// Decode only the chunks in [chunk_start, chunk_end) of an FM++ payload.
+//
+// The container already carries everything needed to do this: a 4-byte chunk count,
+// a 4-byte size per chunk, then the chunks themselves, each independently decodable
+// (its own frequency table and range-coded stream). `decode_fmpp_cxx` walked all of
+// them unconditionally, so a 4 KiB page fault through the mount decoded an entire
+// tensor -- 262 MB of work to answer 4 KiB. This exposes the addressability the
+// format always had.
+//
+// Returns a flat int32 tensor covering elements
+// [chunk_start*FMPP_CHUNK_SIZE, min(total_elements, chunk_end*FMPP_CHUNK_SIZE)).
+torch::Tensor decode_fmpp_range_cxx(py::buffer compressed_bytes,
+                                    int64_t chunk_start,
+                                    int64_t chunk_end,
+                                    int64_t total_elements) {
+    ByteInput in(compressed_bytes);
+    const uint8_t* in_data = in.data;
+
+    if (in.size < 4) {
+        throw std::runtime_error("fmpp payload too short to hold a chunk table");
+    }
+    uint32_t num_chunks = (in_data[0] << 24) | (in_data[1] << 16) | (in_data[2] << 8) | in_data[3];
+
+    if (chunk_start < 0 || chunk_end < chunk_start || chunk_end > (int64_t)num_chunks) {
+        throw std::runtime_error("chunk range out of bounds for this payload");
+    }
+    if (total_elements < 0) {
+        throw std::runtime_error("total_elements must be non-negative");
+    }
+
+    size_t N = (size_t)total_elements;
+    size_t pos = 4;
+    size_t data_pos = 4 + (size_t)num_chunks * 4;
+    if (in.size < data_pos) {
+        throw std::runtime_error("fmpp payload truncated inside the chunk table");
+    }
+
+    // Chunk payloads are variable length, so offsets are only known by walking the
+    // size table from the start -- cheap (4 bytes per chunk) next to decoding.
+    std::vector<uint32_t> chunk_sizes(num_chunks);
+    std::vector<size_t> chunk_offsets(num_chunks);
+    for (size_t c = 0; c < num_chunks; c++) {
+        chunk_sizes[c] = (in_data[pos] << 24) | (in_data[pos+1] << 16)
+                       | (in_data[pos+2] << 8) | in_data[pos+3];
+        pos += 4;
+        chunk_offsets[c] = data_pos;
+        data_pos += chunk_sizes[c];
+    }
+    if (data_pos > in.size) {
+        throw std::runtime_error("fmpp payload truncated: chunk table overruns the buffer");
+    }
+
+    size_t elem_start = (size_t)chunk_start * FMPP_CHUNK_SIZE;
+    size_t elem_end = std::min(N, (size_t)chunk_end * FMPP_CHUNK_SIZE);
+    if (elem_start > N) elem_start = N;
+    if (elem_end < elem_start) elem_end = elem_start;
+
+    torch::Tensor out = torch::empty({(int64_t)(elem_end - elem_start)},
+                                     torch::dtype(torch::kInt32));
+    int32_t* arr = out.data_ptr<int32_t>();
+
+    size_t n_sel = (size_t)(chunk_end - chunk_start);
+    parallel_for_chunks(n_sel, [&](size_t k) {
+        size_t c = (size_t)chunk_start + k;
+        size_t start = c * FMPP_CHUNK_SIZE;
+        if (start >= N) return;
+        size_t len = std::min((size_t)FMPP_CHUNK_SIZE, N - start);
+        decode_fmpp_chunk(in_data + chunk_offsets[c], chunk_sizes[c],
+                          arr + (start - elem_start), len);
+    });
+
+    return out;
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.attr("FMPP_CHUNK_SIZE") = (int64_t)FMPP_CHUNK_SIZE;
+    m.def("decode_fmpp_range_cxx", &decode_fmpp_range_cxx,
+          "FM++ partial decode of a chunk interval");
     m.def("encode_cxx", &encode_cxx, "Range Encode");
     m.def("decode_cxx", &decode_cxx, "Range Decode");
     m.def("encode_byte_grouped_cxx", &encode_byte_grouped_cxx, "Byte Grouped Range Encode");

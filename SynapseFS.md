@@ -119,3 +119,10 @@ Should contain all source code, matching the GitHub repo submission exactly (wit
 
 **Note:** The weightage next to each component is not used for objective scoring, it only gives participants a sense of relative importance. All scoring, including these weightages, is subjective, judgement based, and subject to change. For the architectural components in particular (alignment, storage/lineage, filesystem access, networking), judges will favor solutions that show original thinking, well-reasoned trade-offs, and a deep understanding of the problem over solutions that simply follow the most common or first-suggested approach. Two systems that "work" equally well on the surface may score differently if one handles edge cases more smartly, justifies its method choices, or tries something non-obvious that improves cost, accuracy, or speed. Teams are strongly encouraged to explain why they built something a certain way, not just what they built, in both documentation and presentation, since judges will factor this reasoning directly into scores.
 
+
+
+New clarifications:
+
+Since no graph-edge format was previously specified, mandatory fixtures will not contain ResNet-style skip connections, multi-branch graphs, add, or concatenation nodes. Supporting these remains optional.
+
+Pools are free to decide there own merging policy. Make sure the policy is clearly documented.
