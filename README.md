@@ -125,45 +125,6 @@ Diverged histories: `pull` refuses (use `--force` to discard local commits), `pu
 is rejected with HTTP 409. An interrupted transfer resumes without re-sending
 already-received blocks.
 
-## `config.json` topology
-
-Alignment quality is best when a `config.json` describing the layer graph sits next
-to the checkpoint (`model_config.json` or `config.json`), as the evaluation fixtures
-provide:
-
-```json
-{ "layers": [
-    {"type": "conv2d", "in_channels": 3, "out_channels": 16, "kernel_size": 3},
-    {"type": "batchnorm2d", "num_features": 16},
-    {"type": "relu"},
-    {"type": "flatten"},
-    {"type": "linear", "in_features": 1024, "out_features": 10}
-] }
-```
-
-Without one, a shape-based heuristic infers the graph (works for standard MLP/CNN
-naming). A config that doesn't match the checkpoint is ignored, never half-trusted.
-
-## Tests and benchmarks
-
-Everything is generated on the fly — no large fixtures are committed.
-
-```bash
-pytest                                   # full suite (~2 min; FUSE tests
-                                         #  auto-skip if /dev/fuse is absent)
-pytest tests/test_mount.py -q            # one area
-pytest tests/test_vcs.py::test_verify_detects_bit_rot_in_every_object -q  # one test
-
-python benchmarks/run_benchmarks.py --quick     # small models, ~2 min
-python benchmarks/run_benchmarks.py             # up to a 490M-param / 1 GB model
-```
-
-The benchmark harness writes markdown tables to `benchmarks/results.md` (also
-embedded in [report.md](report.md)) covering: permutation-recovery accuracy,
-alignment wall time and peak RSS/VRAM, residual ratios, out-of-core reconstruction,
-verify throughput, FUSE sequential/random/concurrent read performance, daemon RSS,
-and differential-sync efficiency.
-
 ## CLI reference
 
 | Command | Description |
@@ -188,7 +149,7 @@ and differential-sync efficiency.
 ```
 synapsefs/
   parser/topology.py      config/shape → permutation groups (incl. flatten blocks)
-  alignment/engine.py     out-of-core PCD alignment (Hungarian per group)
+  alignment/engine.py     out-of-core PCD alignment 
   core/compression.py     FM-Delta mapping + codec selection
   core/csrc/range_coder.cpp   FM++ chunk-parallel range coder (C++17)
   core/artifact.py        .syndiff container: create / apply (byte-exact)
@@ -198,6 +159,4 @@ synapsefs/
   vcs/synapseclient.py    the `synapse` CLI
   mount/                  FUSE daemon + on-demand virtual reader
   net/                    HTTP peer server + differential sync client
-tests/                    85-test suite (pytest)
-benchmarks/               reproducible benchmark harness
 ```
